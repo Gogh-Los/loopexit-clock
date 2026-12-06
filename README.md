@@ -1,4 +1,8 @@
-# LoopExit
+<p align="center">
+  <img src="assets/logo-rounded.png" alt="LoopExit logo" width="120">
+</p>
+
+<h1 align="center">LoopExit</h1>
 
 LoopExit 是一个 Windows 桌面小窗，用 Rust 和 Win32 显示本地时钟、日期和久坐倒计时。界面用逐像素透明度、渐变和高光绘制玻璃效果，桌面背景直接透过面板。[Win32 分层窗口](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#layered-windows)
 
