@@ -37,6 +37,10 @@ impl Reminder {
         u64::from(self.seconds) * 1000
     }
 
+    pub fn rest_finished(self) -> bool {
+        self.session == Session::Rest && self.phase == Phase::Due
+    }
+
     pub fn progress(self, now_ms: u64) -> (u64, u64) {
         let duration = self.duration_ms();
         let remaining = self.remaining_ms(now_ms);

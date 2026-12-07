@@ -243,6 +243,7 @@ pub struct Status {
 impl Status {
     pub fn new(reminder: Reminder, now: u64) -> Self {
         let (label, tint) = match (reminder.session, reminder.phase) {
+            (Session::Rest, Phase::Due) => ("休息已结束 · 等待开始专注", MINT),
             (Session::Rest, _) => ("起身休息中 · 剩余休息时间", MINT),
             (_, Phase::Paused { .. }) => ("久坐专注 · 已暂停", MUTED),
             (_, Phase::Due) => ("专注已结束 · 起来活动一下", WARM),

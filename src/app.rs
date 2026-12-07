@@ -145,6 +145,35 @@ fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
+fn apply_timer_command(
+    mut timer: Reminder,
+    was_due: bool,
+    command: usize,
+    settings: Settings,
+    now: u64,
+) -> Option<Reminder> {
+    match command {
+        RESTART if !timer.rest_finished() => {
+            timer = Reminder::new(settings.focus, Session::Focus, now);
+        }
+        SWITCH_SESSION if timer.session == Session::Focus => {
+            timer = Reminder::new(settings.rest, Session::Rest, now);
+        }
+        SWITCH_SESSION if !timer.rest_finished() => timer.phase = Phase::Due,
+        START_OR_PAUSE if was_due => {
+            timer = match timer.session {
+                Session::Focus => Reminder::new(settings.rest, Session::Rest, now),
+                Session::Rest => Reminder::new(settings.focus, Session::Focus, now),
+            };
+        }
+        START_OR_PAUSE if timer.session == Session::Focus && timer.phase != Phase::Due => {
+            timer.toggle(now);
+        }
+        _ => return None,
+    }
+    Some(timer)
+}
+
 struct App {
     reminder: Cell<Reminder>,
     settings: Cell<Settings>,
@@ -226,15 +255,9 @@ impl App {
     fn update_reminder(&self, hwnd: HWND, now: u64) -> Reminder {
         let mut timer = self.reminder.get();
         if timer.update(now) {
-            if timer.session == Session::Rest {
-                timer = Reminder::new(self.settings.get().focus, Session::Focus, now);
-                self.reminder.set(timer);
-                self.notify(hwnd, Some(Session::Rest));
-            } else {
-                self.reminder.set(timer);
-                if !self.notify(hwnd, Some(Session::Focus)) && !visible(hwnd) {
-                    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-                }
+            self.reminder.set(timer);
+            if !self.notify(hwnd, Some(timer.session)) && !visible(hwnd) {
+                unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             }
         }
         timer
@@ -382,14 +405,14 @@ impl App {
                     return Ok(());
                 }
                 let previous = self.settings.replace(updated);
-                let timer = self.reminder.get();
+                let now = awake_ms();
+                let timer = self.update_reminder(hwnd, now);
                 let (before, after) = if timer.session == Session::Rest {
                     (previous.rest, updated.rest)
                 } else {
                     (previous.focus, updated.focus)
                 };
                 if before != after && timer.phase != Phase::Due {
-                    let now = awake_ms();
                     let mut replacement = Reminder::new(after, timer.session, now);
                     if matches!(timer.phase, Phase::Paused { .. }) {
                         replacement.toggle(now);
@@ -574,7 +597,7 @@ impl App {
                     "起来活动一下",
                     "专注时间到了。起身后，点击「我已起身」开始休息。",
                 ),
-                Session::Rest => ("休息结束", "下一轮专注已开始。"),
+                Session::Rest => ("休息结束", "点击「开始专注」开始下一轮倒计时。"),
             };
             copy_string(&mut data.szInfoTitle, title);
             copy_string(&mut data.szInfo, body);
@@ -655,30 +678,15 @@ impl App {
             }
             START_OR_PAUSE | RESTART | SWITCH_SESSION => {
                 let now = awake_ms();
-                let before = self.reminder.get();
-                let mut timer = self.update_reminder(hwnd, now);
-                let settings = self.settings.get();
-                match command {
-                    RESTART => timer = Reminder::new(settings.focus, Session::Focus, now),
-                    SWITCH_SESSION => {
-                        timer = if timer.session == Session::Rest || before.session == Session::Rest
-                        {
-                            Reminder::new(settings.focus, Session::Focus, now)
-                        } else {
-                            Reminder::new(settings.rest, Session::Rest, now)
-                        };
+                let was_due = self.reminder.get().phase == Phase::Due;
+                let timer = self.update_reminder(hwnd, now);
+                if let Some(timer) =
+                    apply_timer_command(timer, was_due, command, self.settings.get(), now)
+                {
+                    self.reminder.set(timer);
+                    if command != START_OR_PAUSE || was_due {
+                        self.notify(hwnd, None);
                     }
-                    _ if timer.session == Session::Focus && timer.phase != Phase::Due => {
-                        timer.toggle(now)
-                    }
-                    _ if before.phase == Phase::Due => {
-                        timer = Reminder::new(settings.rest, Session::Rest, now);
-                    }
-                    _ => {}
-                }
-                self.reminder.set(timer);
-                if command != START_OR_PAUSE || before.phase == Phase::Due {
-                    self.notify(hwnd, None);
                 }
             }
             _ => {}
@@ -688,7 +696,7 @@ impl App {
 
     fn show_menu(&self, hwnd: HWND, point: POINT) -> io::Result<()> {
         let menu = Menu::new()?;
-        let reminder = self.reminder.get();
+        let reminder = self.update_reminder(hwnd, awake_ms());
         if reminder.session == Session::Focus && reminder.phase != Phase::Due {
             let action = if matches!(reminder.phase, Phase::Paused { .. }) {
                 w!("继续专注\t空格")
@@ -697,13 +705,17 @@ impl App {
             };
             menu.add(MF_STRING, START_OR_PAUSE, action)?;
         }
-        let session = if reminder.session == Session::Rest {
-            w!("提前结束休息")
+        if reminder.rest_finished() {
+            menu.add(MF_STRING, START_OR_PAUSE, w!("开始专注\t空格"))?;
         } else {
-            w!("我已起身")
-        };
-        menu.add(MF_STRING, SWITCH_SESSION, session)?;
-        menu.add(MF_STRING, RESTART, w!("重置专注\tR"))?;
+            let session = if reminder.session == Session::Rest {
+                w!("提前结束休息")
+            } else {
+                w!("我已起身")
+            };
+            menu.add(MF_STRING, SWITCH_SESSION, session)?;
+            menu.add(MF_STRING, RESTART, w!("重置专注\tR"))?;
+        }
         menu.add(MF_SEPARATOR, 0, null())?;
         menu.add(MF_STRING, SETTINGS, w!("设置"))?;
         let full = if self.fullscreen.get().is_some() {
@@ -1103,5 +1115,41 @@ impl Menu {
 impl Drop for Menu {
     fn drop(&mut self) {
         unsafe { DestroyMenu(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_rest_waits_for_focus_to_start() {
+        let settings = Settings::default();
+        let mut timer = Reminder::new(60, Session::Rest, 0);
+        assert!(timer.update(60_000));
+        assert!(timer.rest_finished());
+        assert!(apply_timer_command(timer, false, START_OR_PAUSE, settings, 60_000).is_none());
+        assert!(apply_timer_command(timer, false, SWITCH_SESSION, settings, 60_000).is_none());
+
+        let later = 120_000;
+        assert!(!timer.update(later));
+        assert_eq!(timer.remaining_ms(later), 0);
+        assert!(apply_timer_command(timer, true, RESTART, settings, later).is_none());
+
+        let focus = apply_timer_command(timer, true, START_OR_PAUSE, settings, later).unwrap();
+        assert_eq!(focus.session, Session::Focus);
+        assert_eq!(focus.remaining_ms(later), u64::from(settings.focus) * 1000);
+        assert_eq!(focus.progress(later).0, 0);
+    }
+
+    #[test]
+    fn ending_rest_early_waits_for_focus_to_start() {
+        let settings = Settings::default();
+        let timer = Reminder::new(60, Session::Rest, 0);
+        let mut timer =
+            apply_timer_command(timer, false, SWITCH_SESSION, settings, 10_000).unwrap();
+        assert!(timer.rest_finished());
+        assert!(!timer.update(60_000));
+        assert_eq!(timer.remaining_ms(60_000), 0);
     }
 }

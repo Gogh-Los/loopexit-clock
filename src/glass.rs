@@ -50,13 +50,18 @@ fn actions(reminder: Reminder) -> (Option<Box2>, Box2) {
 
 pub fn control_at(x: i32, y: i32, dpi: u32, reminder: Reminder) -> Option<Control> {
     let (toggle, session) = actions(reminder);
+    let session_control = if reminder.rest_finished() {
+        Control::Toggle
+    } else {
+        Control::Session
+    };
     [
         (Some(PIN), Control::Pin),
         (Some(HIDE), Control::Hide),
         (Some(SETTINGS), Control::Settings),
         (Some(FULLSCREEN), Control::Fullscreen),
         (toggle, Control::Toggle),
-        (Some(session), Control::Session),
+        (Some(session), session_control),
     ]
     .into_iter()
     .find_map(|(bounds, control)| bounds.filter(|b| b.contains(x, y, dpi)).map(|_| control))
@@ -316,7 +321,9 @@ impl Glass {
             status.seconds / 60,
             status.seconds % 60
         ));
-        let action = if reminder.session == Session::Rest {
+        let action = if reminder.rest_finished() {
+            "开始专注"
+        } else if reminder.session == Session::Rest {
             "提前结束休息"
         } else {
             "我已起身"
