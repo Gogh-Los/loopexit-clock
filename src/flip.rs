@@ -1,5 +1,7 @@
 use std::io;
+use std::mem::size_of;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -15,7 +17,7 @@ const BACKGROUND: u32 = 0x111111;
 const BLUE: u32 = 0x35bdf3;
 const FULL_HINGE: u32 = 0x101010;
 const HINGE: u32 = 0x101826;
-const FLIP_MS: u16 = 180;
+const FLIP_DURATION: Duration = Duration::from_millis(360);
 
 #[derive(Clone, Copy)]
 pub struct Face {
@@ -23,89 +25,293 @@ pub struct Face {
     pub seconds: bool,
 }
 
-impl Face {
-    fn changes(self) -> bool {
-        self.seconds || self.local.wSecond == 0
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardFlip {
+    pub before: u32,
+    pub current: u32,
+    pub progress: f32,
+}
 
-    pub fn next_frame(self, animated_delay: u16) -> u32 {
-        let elapsed = self.local.wMilliseconds;
-        if self.changes() && elapsed < FLIP_MS {
-            u32::from((FLIP_MS - elapsed).min(animated_delay))
-        } else {
-            1000 - u32::from(elapsed)
+impl CardFlip {
+    pub fn is_animating(self) -> bool {
+        self.before != self.current && self.progress < 1.0
+    }
+}
+
+pub struct FlipTracker {
+    values: Option<[u32; 3]>,
+    flips: [(u32, u32, Option<Instant>); 3],
+}
+
+impl FlipTracker {
+    pub fn new() -> Self {
+        Self {
+            values: None,
+            flips: [(0, 0, None); 3],
         }
     }
 
-    fn values(self) -> [(u32, u32); 3] {
-        let now = u32::from(self.local.wHour) * 3600
-            + u32::from(self.local.wMinute) * 60
-            + u32::from(self.local.wSecond);
-        let previous = (now + 86_399) % 86_400;
-        [(3600, 24), (60, 60), (1, 60)]
-            .map(|(divisor, modulus)| (previous / divisor % modulus, now / divisor % modulus))
+    pub fn reset(&mut self) {
+        self.values = None;
+        self.flips = [(0, 0, None); 3];
     }
 
-    pub fn draw(self, dc: HDC, row: RECT, font: &Digits, gap: i32, radius: i32) -> io::Result<()> {
-        let elapsed = self.local.wMilliseconds;
-        for (card, (before, current)) in cards(row, gap, self.seconds).zip(self.values()) {
-            let middle = (card.top + card.bottom) / 2;
-            rounded(dc, card, radius, 0x18263a)?;
-            let upper = RECT {
-                bottom: middle,
-                ..card
-            };
-            let lower = RECT {
-                top: middle,
-                ..card
-            };
-            {
-                let _clip = Clip::new(dc, upper)?;
-                rounded(dc, card, radius, 0x203149)?;
+    pub fn sample(&mut self, local: SYSTEMTIME, seconds: bool, now: Instant) -> [CardFlip; 3] {
+        let current = [
+            u32::from(local.wHour),
+            u32::from(local.wMinute),
+            u32::from(local.wSecond),
+        ];
+        if let Some(prev) = self.values {
+            self.values = Some(current);
+            for (index, &value) in current.iter().enumerate() {
+                if index == 2 && !seconds {
+                    self.flips[2] = (value, value, None);
+                } else if value != prev[index] {
+                    self.flips[index] = (prev[index], value, Some(now));
+                } else if let Some(started) = self.flips[index].2
+                    && now.saturating_duration_since(started) >= FLIP_DURATION
+                {
+                    self.flips[index] = (value, value, None);
+                }
             }
+        } else {
+            self.values = Some(current);
+            for (index, &value) in current.iter().enumerate() {
+                self.flips[index] = (value, value, None);
+            }
+        }
 
-            if current == before || elapsed >= FLIP_MS {
-                font.draw(dc, card, current, WHITE)?;
-            } else if elapsed < FLIP_MS / 2 {
-                half(dc, font, card, lower, before, 1.0)?;
-                half(dc, font, card, upper, current, 1.0)?;
-                let height = (upper.bottom - upper.top) as f32;
-                let ratio = 1.0 - f32::from(elapsed) / f32::from(FLIP_MS / 2);
-                let flap = RECT {
-                    top: middle - (height * ratio) as i32,
-                    ..upper
-                };
-                fill(dc, flap, 0x263953)?;
-                half(dc, font, card, flap, before, ratio)?;
-            } else {
-                half(dc, font, card, upper, current, 1.0)?;
-                half(dc, font, card, lower, before, 1.0)?;
-                let height = (lower.bottom - lower.top) as f32;
-                let ratio = f32::from(elapsed - FLIP_MS / 2) / f32::from(FLIP_MS / 2);
-                let flap = RECT {
-                    bottom: middle + (height * ratio) as i32,
-                    ..lower
-                };
-                fill(dc, flap, 0x1b2b41)?;
-                half(dc, font, card, flap, current, ratio)?;
+        let duration = FLIP_DURATION.as_secs_f32();
+        std::array::from_fn(|index| {
+            let (before, current, started) = self.flips[index];
+            let progress = match started {
+                Some(started) => (now.saturating_duration_since(started).as_secs_f32() / duration)
+                    .clamp(0.0, 1.0),
+                None => 1.0,
+            };
+            CardFlip {
+                before,
+                current,
+                progress,
             }
-            fill(
-                dc,
-                RECT {
-                    top: middle,
-                    bottom: middle + (radius / 16).max(1),
-                    ..card
-                },
-                HINGE,
+        })
+    }
+
+    pub fn needs_vsync(&self, local: SYSTEMTIME, seconds: bool) -> bool {
+        let count = if seconds { 3 } else { 2 };
+        let animating = self.flips[..count]
+            .iter()
+            .any(|(_, _, started)| started.is_some());
+        let about_to_flip = local.wMilliseconds >= 975 && (seconds || local.wSecond == 59);
+        animating || about_to_flip
+    }
+
+    pub fn next_delay(&self, local: SYSTEMTIME, seconds: bool) -> u32 {
+        let count = if seconds { 3 } else { 2 };
+        if self.flips[..count]
+            .iter()
+            .any(|(_, _, started)| started.is_some())
+        {
+            return 32;
+        }
+        let to_next_sec = 1000 - u32::from(local.wMilliseconds);
+        if seconds || local.wSecond == 59 {
+            to_next_sec.saturating_sub(20).max(10)
+        } else {
+            to_next_sec
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CardTheme {
+    pub upper: u32,
+    pub lower: u32,
+    pub digit: u32,
+    pub hinge: u32,
+    pub hinge_height: i32,
+    pub corner_radius: f32,
+}
+
+impl CardTheme {
+    pub(crate) fn glass(dpi: u32) -> Self {
+        let radius = scale(16, dpi);
+        Self {
+            upper: 0x203149,
+            lower: 0x18263a,
+            digit: WHITE,
+            hinge: HINGE,
+            hinge_height: (radius / 16).max(1),
+            corner_radius: radius as f32 * 0.5,
+        }
+    }
+}
+
+struct RowAccum {
+    r: Vec<u32>,
+    g: Vec<u32>,
+    b: Vec<u32>,
+    a: Vec<u32>,
+}
+
+impl RowAccum {
+    fn new(width: usize) -> Self {
+        Self {
+            r: vec![0; width],
+            g: vec![0; width],
+            b: vec![0; width],
+            a: vec![0; width],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.r.fill(0);
+        self.g.fill(0);
+        self.b.fill(0);
+        self.a.fill(0);
+    }
+}
+
+struct DeckCard {
+    rect: RECT,
+    current: Option<CardImage>,
+    previous: Option<CardImage>,
+    invalidation: Option<(u32, u32, bool)>,
+}
+
+pub(crate) struct CardDeck {
+    pub(crate) seconds: bool,
+    width: i32,
+    height: i32,
+    theme: CardTheme,
+    mask: Vec<u8>,
+    cards: Vec<DeckCard>,
+    acc: RowAccum,
+}
+
+impl CardDeck {
+    pub(crate) fn new(row: RECT, gap: i32, seconds: bool, theme: CardTheme) -> Self {
+        let cards: Vec<_> = cards(row, gap, seconds)
+            .map(|rect| DeckCard {
+                rect,
+                current: None,
+                previous: None,
+                invalidation: None,
+            })
+            .collect();
+        let rect = cards[0].rect;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        Self {
+            seconds,
+            width,
+            height,
+            theme,
+            mask: rounded_mask(width, height, theme.corner_radius),
+            cards,
+            acc: RowAccum::new(width.max(0) as usize),
+        }
+    }
+
+    pub(crate) fn draw_into(
+        &mut self,
+        dst: &mut [u32],
+        dst_stride: usize,
+        digits: &Digits,
+        flips: [CardFlip; 3],
+    ) -> io::Result<()> {
+        for index in 0..self.cards.len() {
+            let rect = self.cards[index].rect;
+            self.draw_card(
+                index,
+                dst,
+                dst_stride,
+                rect.left,
+                rect.top,
+                digits,
+                flips[index],
             )?;
         }
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_card(
+        &mut self,
+        index: usize,
+        dst: &mut [u32],
+        dst_stride: usize,
+        ox: i32,
+        oy: i32,
+        digits: &Digits,
+        flip: CardFlip,
+    ) -> io::Result<()> {
+        let card = &mut self.cards[index];
+        let animating = flip.is_animating();
+        if animating
+            && card
+                .current
+                .as_ref()
+                .is_some_and(|image| image.value == Some(flip.before))
+        {
+            std::mem::swap(&mut card.current, &mut card.previous);
+        }
+        CardImage::prepare(
+            &mut card.current,
+            self.width,
+            self.height,
+            digits,
+            flip.current,
+            self.theme,
+        );
+        let current_pixels = &card.current.as_ref().unwrap().pixels;
+        let before_pixels = if animating {
+            CardImage::prepare(
+                &mut card.previous,
+                self.width,
+                self.height,
+                digits,
+                flip.before,
+                self.theme,
+            );
+            &card.previous.as_ref().unwrap().pixels
+        } else {
+            current_pixels
+        };
+        compose_card(
+            dst,
+            dst_stride,
+            ox,
+            oy,
+            self.width,
+            self.height,
+            &self.mask,
+            before_pixels,
+            current_pixels,
+            if animating { flip.progress } else { 1.0 },
+            self.theme,
+            &mut self.acc,
+        );
+        Ok(())
+    }
+}
+
+struct GlyphBitmap {
+    alpha: Vec<u8>,
+    width: i32,
+    height: i32,
+    bmp_left: i32,
+    bmp_top: i32,
+    bounds_left: i32,
+    bounds_width: i32,
+    bounds_top: i32,
+    bounds_bottom: i32,
+    advance: i32,
 }
 
 pub(crate) struct Digits {
-    font: Font,
-    glyphs: [GLYPHMETRICS; 10],
+    glyphs: [GlyphBitmap; 10],
     digit_width: i32,
     top: i32,
     bottom: i32,
@@ -114,46 +320,35 @@ pub(crate) struct Digits {
 impl Digits {
     pub(crate) fn new(dc: HDC, dpi: u32, size: i32) -> io::Result<Self> {
         let font = Font::new(dpi, size, FW_BOLD)?;
-        let mut glyphs = [GLYPHMETRICS::default(); 10];
         let mut identity = MAT2::default();
         identity.eM11.value = 1;
         identity.eM22.value = 1;
+        let mut glyphs = Vec::with_capacity(10);
         {
             let _selected = Selected::new(dc, font.0)?;
-            for (number, metrics) in glyphs.iter_mut().enumerate() {
-                let result = unsafe {
-                    GetGlyphOutlineW(
-                        dc,
-                        u32::from(b'0') + number as u32,
-                        GGO_METRICS,
-                        metrics,
-                        0,
-                        null_mut(),
-                        &identity,
-                    )
-                };
-                if result == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
+            for number in 0..10u32 {
+                glyphs.push(extract_glyph(dc, u32::from(b'0') + number, &identity)?);
             }
         }
+        let glyphs: [GlyphBitmap; 10] = glyphs
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("10 digits extracted"));
         let digit_width = glyphs
             .iter()
-            .map(|metrics| i32::from(metrics.gmCellIncX).max(metrics.gmBlackBoxX as i32))
+            .map(|glyph| glyph.advance.max(glyph.bounds_width))
             .max()
             .unwrap_or(1);
-        let top = -glyphs
+        let top = glyphs
             .iter()
-            .map(|metrics| metrics.gmptGlyphOrigin.y)
-            .max()
+            .map(|glyph| glyph.bounds_top)
+            .min()
             .unwrap_or(0);
         let bottom = glyphs
             .iter()
-            .map(|metrics| metrics.gmBlackBoxY as i32 - metrics.gmptGlyphOrigin.y)
+            .map(|glyph| glyph.bounds_bottom)
             .max()
             .unwrap_or(0);
         Ok(Self {
-            font,
             glyphs,
             digit_width,
             top,
@@ -161,30 +356,337 @@ impl Digits {
         })
     }
 
-    fn draw(&self, dc: HDC, card: RECT, value: u32, color: u32) -> io::Result<()> {
+    pub(crate) fn draw_into(
+        &self,
+        dst: &mut [u32],
+        width: i32,
+        height: i32,
+        value: u32,
+        color: u32,
+    ) {
         let digits = [(value / 10) as usize, (value % 10) as usize];
-        let cell_left = (card.left + card.right - self.digit_width * 2) / 2;
-        let baseline = (card.top + card.bottom - self.top - self.bottom) / 2;
-        let _saved = Clip::new(dc, card)?;
-        unsafe {
-            SelectObject(dc, self.font.0);
-            SetTextAlign(dc, TA_LEFT | TA_BASELINE);
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, colorref(color));
-            for (index, digit) in digits.into_iter().enumerate() {
-                let metrics = self.glyphs[digit];
-                let x = centered_glyph_origin(
-                    cell_left + index as i32 * self.digit_width,
-                    self.digit_width,
-                    metrics.gmptGlyphOrigin.x,
-                    metrics.gmBlackBoxX as i32,
-                );
-                let text = u16::from(b'0') + digit as u16;
-                ok(TextOutW(dc, x, baseline, &text, 1))?;
+        let cell_left = (width - self.digit_width * 2) / 2;
+        let baseline = (height - self.top - self.bottom) / 2;
+        let dst_stride = width as usize;
+        for (index, digit) in digits.into_iter().enumerate() {
+            let glyph = &self.glyphs[digit];
+            let origin_x = centered_glyph_origin(
+                cell_left + index as i32 * self.digit_width,
+                self.digit_width,
+                glyph.bounds_left,
+                glyph.bounds_width,
+            );
+            let dst_x0 = origin_x + glyph.bmp_left;
+            let dst_y0 = baseline + glyph.bmp_top;
+            let gx_start = (-dst_x0).max(0);
+            let gy_start = (-dst_y0).max(0);
+            let gx_end = (width - dst_x0).min(glyph.width);
+            let gy_end = (height - dst_y0).min(glyph.height);
+            if gx_start >= gx_end || gy_start >= gy_end {
+                continue;
             }
-            Ok(())
+            let gw = glyph.width as usize;
+            for gy in gy_start..gy_end {
+                let dy = (dst_y0 + gy) as usize;
+                let src_row = gy as usize * gw;
+                let dst_row = dy * dst_stride;
+                for gx in gx_start..gx_end {
+                    let alpha = u32::from(glyph.alpha[src_row + gx as usize]);
+                    if alpha != 0 {
+                        let dx = (dst_x0 + gx) as usize;
+                        dst[dst_row + dx] = blend_pixel(dst[dst_row + dx], color, alpha);
+                    }
+                }
+            }
         }
     }
+}
+
+fn fixed_to_f32(fixed: FIXED) -> f32 {
+    f32::from(fixed.value) + f32::from(fixed.fract) / 65536.0
+}
+
+fn pointfx_to_f32(point: POINTFX) -> (f32, f32) {
+    (fixed_to_f32(point.x), -fixed_to_f32(point.y))
+}
+
+fn flatten_quad(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), out: &mut Vec<(f32, f32)>) {
+    let d = (p0.0 - 2.0 * p1.0 + p2.0).hypot(p0.1 - 2.0 * p1.1 + p2.1);
+    let steps = ((d / 0.4).sqrt().ceil() as usize).clamp(1, 64);
+    for k in 1..=steps {
+        let t = k as f32 / steps as f32;
+        let mt = 1.0 - t;
+        out.push((
+            mt * mt * p0.0 + 2.0 * mt * t * p1.0 + t * t * p2.0,
+            mt * mt * p0.1 + 2.0 * mt * t * p1.1 + t * t * p2.1,
+        ));
+    }
+}
+
+fn flatten_cubic(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    out: &mut Vec<(f32, f32)>,
+) {
+    let d1 = (p0.0 - 2.0 * p1.0 + p2.0).hypot(p0.1 - 2.0 * p1.1 + p2.1);
+    let d2 = (p1.0 - 2.0 * p2.0 + p3.0).hypot(p1.1 - 2.0 * p2.1 + p3.1);
+    let steps = ((15.0 * d1.max(d2)).sqrt().ceil() as usize).clamp(1, 64);
+    for k in 1..=steps {
+        let t = k as f32 / steps as f32;
+        let mt = 1.0 - t;
+        let mt2 = mt * mt;
+        let t2 = t * t;
+        out.push((
+            mt2 * mt * p0.0 + 3.0 * mt2 * t * p1.0 + 3.0 * mt * t2 * p2.0 + t2 * t * p3.0,
+            mt2 * mt * p0.1 + 3.0 * mt2 * t * p1.1 + 3.0 * mt * t2 * p2.1 + t2 * t * p3.1,
+        ));
+    }
+}
+
+fn extract_glyph(dc: HDC, ch: u32, identity: &MAT2) -> io::Result<GlyphBitmap> {
+    let mut metrics = GLYPHMETRICS::default();
+    let size = unsafe {
+        GetGlyphOutlineW(
+            dc,
+            ch,
+            GGO_NATIVE | GGO_UNHINTED,
+            &mut metrics,
+            0,
+            null_mut(),
+            identity,
+        )
+    };
+    if size == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; size as usize];
+    if size > 0 {
+        let res = unsafe {
+            GetGlyphOutlineW(
+                dc,
+                ch,
+                GGO_NATIVE | GGO_UNHINTED,
+                &mut metrics,
+                size,
+                buf.as_mut_ptr().cast(),
+                identity,
+            )
+        };
+        if res == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    let mut contours = Vec::new();
+    let mut offset = 0usize;
+    while offset + size_of::<TTPOLYGONHEADER>() <= buf.len() {
+        let header =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<TTPOLYGONHEADER>()) };
+        let cb = header.cb as usize;
+        if cb < size_of::<TTPOLYGONHEADER>() {
+            break;
+        }
+        let contour_end = (offset + cb).min(buf.len());
+        let start = pointfx_to_f32(header.pfxStart);
+        let mut contour = vec![start];
+        let mut cur = start;
+        let mut pos = offset + size_of::<TTPOLYGONHEADER>();
+        while pos + 4 <= contour_end {
+            let w_type = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(pos).cast::<u16>()) };
+            let cpfx = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(pos + 2).cast::<u16>()) };
+            let pts_start = pos + 4;
+            let next_pos = pts_start + usize::from(cpfx) * size_of::<POINTFX>();
+            if next_pos > contour_end {
+                break;
+            }
+            let pt = |idx: usize| -> (f32, f32) {
+                pointfx_to_f32(unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr()
+                            .add(pts_start + idx * size_of::<POINTFX>())
+                            .cast::<POINTFX>(),
+                    )
+                })
+            };
+            let count = usize::from(cpfx);
+            match u32::from(w_type) {
+                TT_PRIM_LINE => {
+                    for idx in 0..count {
+                        cur = pt(idx);
+                        contour.push(cur);
+                    }
+                }
+                TT_PRIM_QSPLINE if count >= 2 => {
+                    for idx in 0..count - 1 {
+                        let ctrl = pt(idx);
+                        let next = pt(idx + 1);
+                        let end = if idx + 1 == count - 1 {
+                            next
+                        } else {
+                            ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5)
+                        };
+                        flatten_quad(cur, ctrl, end, &mut contour);
+                        cur = end;
+                    }
+                }
+                TT_PRIM_CSPLINE => {
+                    let mut idx = 0;
+                    while idx + 2 < count {
+                        let end = pt(idx + 2);
+                        flatten_cubic(cur, pt(idx), pt(idx + 1), end, &mut contour);
+                        cur = end;
+                        idx += 3;
+                    }
+                }
+                _ => {}
+            }
+            pos = next_pos;
+        }
+        if (cur.0 - start.0).abs() > 1e-4 || (cur.1 - start.1).abs() > 1e-4 {
+            contour.push(start);
+        }
+        if contour.len() >= 3 {
+            contours.push(contour);
+        }
+        offset = contour_end;
+    }
+
+    if contours.is_empty() {
+        return Ok(GlyphBitmap {
+            alpha: vec![0],
+            width: 1,
+            height: 1,
+            bmp_left: 0,
+            bmp_top: 0,
+            bounds_left: 0,
+            bounds_width: 1,
+            bounds_top: 0,
+            bounds_bottom: 0,
+            advance: i32::from(metrics.gmCellIncX),
+        });
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y) in contours.iter().flatten() {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let bounds_left = min_x.floor() as i32;
+    let bounds_width = (max_x.ceil() as i32 - bounds_left).max(1);
+    let bounds_top = min_y.floor() as i32;
+    let bounds_bottom = max_y.ceil() as i32;
+    let bmp_left = bounds_left - 1;
+    let bmp_top = bounds_top - 1;
+    let bmp_width = bounds_width + 2;
+    let bmp_height = (bounds_bottom - bounds_top).max(1) + 2;
+
+    for point in contours.iter_mut().flatten() {
+        point.0 -= bmp_left as f32;
+        point.1 -= bmp_top as f32;
+    }
+    let alpha = rasterize_contours(&contours, bmp_width, bmp_height);
+    Ok(GlyphBitmap {
+        alpha,
+        width: bmp_width,
+        height: bmp_height,
+        bmp_left,
+        bmp_top,
+        bounds_left,
+        bounds_width,
+        bounds_top,
+        bounds_bottom,
+        advance: i32::from(metrics.gmCellIncX),
+    })
+}
+
+fn rasterize_contours(contours: &[Vec<(f32, f32)>], width: i32, height: i32) -> Vec<u8> {
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let stride = (width + 1) as usize;
+    let mut acc = vec![0.0f32; stride * height as usize];
+    let width_f = width as f32;
+    let height_f = height as f32;
+
+    for contour in contours {
+        for edge in contour.windows(2) {
+            let (x0, y0) = edge[0];
+            let (x1, y1) = edge[1];
+            if y0 == y1 {
+                continue;
+            }
+            let (px0, py0, px1, py1, dir) = if y1 > y0 {
+                (x0, y0, x1, y1, 1.0f32)
+            } else {
+                (x1, y1, x0, y0, -1.0f32)
+            };
+            if py1 <= 0.0 || py0 >= height_f {
+                continue;
+            }
+            let dx_dy = (px1 - px0) / (py1 - py0);
+            let y_start = (py0.floor() as i32).max(0);
+            let y_end = (py1.ceil() as i32 - 1).min(height - 1);
+            for y in y_start..=y_end {
+                let sy0 = py0.max(y as f32);
+                let sy1 = py1.min((y + 1) as f32);
+                let dy = sy1 - sy0;
+                if dy <= 0.0 {
+                    continue;
+                }
+                let sx0 = px0 + (sy0 - py0) * dx_dy;
+                let sx1 = px0 + (sy1 - py0) * dx_dy;
+                let (xa, xb) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
+                let row = y as usize * stride;
+                if xb <= 0.0 {
+                    acc[row] += dir * dy;
+                    continue;
+                }
+                if xa >= width_f {
+                    continue;
+                }
+                let span = xb - xa;
+                if xa < 0.0 {
+                    let sub_dy = if span > 0.0 { dy * (-xa) / span } else { dy };
+                    acc[row] += dir * sub_dy;
+                }
+                let ix_start = (xa.floor() as i32).max(0);
+                let ix_end = (xb.ceil() as i32 - 1).min(width - 1);
+                for ix in ix_start..=ix_end {
+                    let cx0 = xa.max(ix as f32);
+                    let cx1 = xb.min((ix + 1) as f32);
+                    let sub_dy = if span > 0.0 {
+                        dy * (cx1 - cx0) / span
+                    } else {
+                        dy
+                    };
+                    let x_mid = 0.5 * (cx0 + cx1) - ix as f32;
+                    let col = ix as usize;
+                    acc[row + col] += dir * sub_dy * (1.0 - x_mid);
+                    acc[row + col + 1] += dir * sub_dy * x_mid;
+                }
+            }
+        }
+    }
+
+    let w = width as usize;
+    let mut bitmap = vec![0u8; w * height as usize];
+    for y in 0..height as usize {
+        let row = y * stride;
+        let out_row = y * w;
+        let mut winding = 0.0f32;
+        for x in 0..w {
+            winding += acc[row + x];
+            bitmap[out_row + x] = (winding.abs().min(1.0) * 255.0).round() as u8;
+        }
+    }
+    bitmap
 }
 
 fn centered_glyph_origin(
@@ -211,27 +713,211 @@ fn cards(row: RECT, gap: i32, seconds: bool) -> impl Iterator<Item = RECT> {
     })
 }
 
-fn half(dc: HDC, font: &Digits, card: RECT, clip: RECT, number: u32, ratio: f32) -> io::Result<()> {
-    if clip.bottom <= clip.top || ratio <= 0.0 {
-        return Ok(());
-    }
-    let _clip = Clip::new(dc, clip)?;
-    if ratio < 1.0 {
-        let middle = (card.top + card.bottom) as f32 * 0.5;
-        unsafe {
-            ok(SetGraphicsMode(dc, GM_ADVANCED))?;
-            ok(SetWorldTransform(
-                dc,
-                &XFORM {
-                    eM11: 1.0,
-                    eM22: ratio,
-                    eDy: middle * (1.0 - ratio),
-                    ..Default::default()
-                },
-            ))?;
+fn rounded_mask(width: i32, height: i32, radius: f32) -> Vec<u8> {
+    let mut mask = Vec::with_capacity((width * height).max(0) as usize);
+    let half_w = width as f32 * 0.5;
+    let half_h = height as f32 * 0.5;
+    let radius = radius.min(half_w).min(half_h);
+    for y in 0..height {
+        let dy = (y as f32 + 0.5 - half_h).abs() - half_h + radius;
+        for x in 0..width {
+            let dx = (x as f32 + 0.5 - half_w).abs() - half_w + radius;
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            mask.push((cov * 255.0).round() as u8);
         }
     }
-    font.draw(dc, card, number, WHITE)
+    mask
+}
+
+#[inline]
+fn blend_pixel(bg: u32, fg: u32, alpha: u32) -> u32 {
+    if alpha == 0 {
+        return bg;
+    }
+    if alpha >= 255 {
+        return fg & 0x00ff_ffff;
+    }
+    let w = alpha + (alpha >> 7);
+    let rb = (((bg & 0x00ff_00ff) * (256 - w) + (fg & 0x00ff_00ff) * w) >> 8) & 0x00ff_00ff;
+    let g = (((bg & 0x0000_ff00) * (256 - w) + (fg & 0x0000_ff00) * w) >> 8) & 0x0000_ff00;
+    rb | g
+}
+
+#[inline]
+fn shade_pixel(rgb: u32, shade: u32) -> u32 {
+    if shade >= 256 {
+        return rgb & 0x00ff_ffff;
+    }
+    let rb = (((rgb & 0x00ff_00ff) * shade) >> 8) & 0x00ff_00ff;
+    let g = (((rgb & 0x0000_ff00) * shade) >> 8) & 0x0000_ff00;
+    rb | g
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_card(
+    dst: &mut [u32],
+    dst_stride: usize,
+    ox: i32,
+    oy: i32,
+    width: i32,
+    height: i32,
+    mask: &[u8],
+    before: &[u32],
+    current: &[u32],
+    progress: f32,
+    theme: CardTheme,
+    acc: &mut RowAccum,
+) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let w = width as usize;
+    let mid = height / 2;
+    let settled = progress >= 1.0;
+
+    for y in 0..height {
+        let src_row = y as usize * w;
+        let dst_row = (oy + y) as usize * dst_stride + ox as usize;
+        let src = if settled || y < mid { current } else { before };
+        for x in 0..w {
+            let alpha = u32::from(mask[src_row + x]);
+            dst[dst_row + x] = blend_pixel(dst[dst_row + x], src[src_row + x], alpha);
+        }
+    }
+
+    if !settled {
+        if progress < 0.5 {
+            let u = progress * 2.0;
+            let ratio = (u * std::f32::consts::FRAC_PI_2).cos().clamp(0.0, 1.0);
+            let flap_h = mid as f32 * ratio;
+            if flap_h > 0.05 {
+                let shade = (256.0 * (0.72 + 0.28 * ratio)).round().clamp(0.0, 256.0) as u32;
+                resample_flap_band(
+                    dst,
+                    dst_stride,
+                    ox,
+                    oy,
+                    width,
+                    height,
+                    before,
+                    mask,
+                    0,
+                    mid,
+                    mid as f32 - flap_h,
+                    mid as f32,
+                    shade,
+                    acc,
+                );
+            }
+        } else {
+            let v = (progress - 0.5) * 2.0;
+            let ratio = (v * std::f32::consts::FRAC_PI_2).sin().clamp(0.0, 1.0);
+            let flap_h = (height - mid) as f32 * ratio;
+            if flap_h > 0.05 {
+                let shade = (256.0 * (0.72 + 0.28 * ratio)).round().clamp(0.0, 256.0) as u32;
+                resample_flap_band(
+                    dst,
+                    dst_stride,
+                    ox,
+                    oy,
+                    width,
+                    height,
+                    current,
+                    mask,
+                    mid,
+                    height,
+                    mid as f32,
+                    mid as f32 + flap_h,
+                    shade,
+                    acc,
+                );
+            }
+        }
+    }
+
+    let hinge_end = (mid + theme.hinge_height).min(height);
+    for y in mid..hinge_end {
+        let src_row = y as usize * w;
+        let dst_row = (oy + y) as usize * dst_stride + ox as usize;
+        for x in 0..w {
+            let alpha = u32::from(mask[src_row + x]);
+            dst[dst_row + x] = blend_pixel(dst[dst_row + x], theme.hinge, alpha);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resample_flap_band(
+    dst: &mut [u32],
+    dst_stride: usize,
+    ox: i32,
+    oy: i32,
+    width: i32,
+    height: i32,
+    src: &[u32],
+    mask: &[u8],
+    src_y_start: i32,
+    src_y_end: i32,
+    dst_top_f: f32,
+    dst_bottom_f: f32,
+    shade: u32,
+    acc: &mut RowAccum,
+) {
+    let dst_height_f = dst_bottom_f - dst_top_f;
+    if dst_height_f <= 0.0 || src_y_end <= src_y_start {
+        return;
+    }
+    let w = width as usize;
+    let src_span_h = (src_y_end - src_y_start) as f32;
+    let dy_start = (dst_top_f.floor() as i32).clamp(0, height - 1);
+    let dy_end = ((dst_bottom_f - 1e-6).floor() as i32).clamp(0, height - 1);
+
+    for dy in dy_start..=dy_end {
+        let y_lo = (dy as f32).max(dst_top_f);
+        let y_hi = ((dy + 1) as f32).min(dst_bottom_f);
+        let edge_cov = (y_hi - y_lo).clamp(0.0, 1.0);
+        if edge_cov <= 0.0 {
+            continue;
+        }
+        let s0 = (src_y_start as f32 + (y_lo - dst_top_f) / dst_height_f * src_span_h)
+            .clamp(src_y_start as f32, src_y_end as f32);
+        let s1 = (src_y_start as f32 + (y_hi - dst_top_f) / dst_height_f * src_span_h)
+            .clamp(src_y_start as f32, src_y_end as f32);
+        let total_span = (s1 - s0).max(1e-5);
+        let r_start = (s0.floor() as i32).clamp(src_y_start, src_y_end - 1);
+        let r_end = ((s1 - 1e-6).floor() as i32).clamp(r_start, src_y_end - 1);
+
+        acc.clear();
+        let mut sum_w = 0u32;
+        for sr in r_start..=r_end {
+            let overlap = (s1.min((sr + 1) as f32) - s0.max(sr as f32)).max(0.0);
+            let weight = (overlap / total_span * 65536.0).round().max(1.0) as u32;
+            sum_w += weight;
+            let row = sr as usize * w;
+            for x in 0..w {
+                let px = src[row + x];
+                let m = u32::from(mask[row + x]);
+                acc.r[x] += ((px >> 16) & 0xff) * weight;
+                acc.g[x] += ((px >> 8) & 0xff) * weight;
+                acc.b[x] += (px & 0xff) * weight;
+                acc.a[x] += m * weight;
+            }
+        }
+
+        let inv = ((1u64 << 32) + u64::from(sum_w) - 1) / u64::from(sum_w);
+        let edge_q = (edge_cov * 256.0).round() as u32;
+        let dst_row = (oy + dy) as usize * dst_stride + ox as usize;
+        for x in 0..w {
+            let r = ((u64::from(acc.r[x]) * inv) >> 32).min(255) as u32;
+            let g = ((u64::from(acc.g[x]) * inv) >> 32).min(255) as u32;
+            let b = ((u64::from(acc.b[x]) * inv) >> 32).min(255) as u32;
+            let a = ((u64::from(acc.a[x]) * inv) >> 32).min(255) as u32;
+            let fg = shade_pixel((r << 16) | (g << 8) | b, shade);
+            let alpha = (a * edge_q + 128) >> 8;
+            dst[dst_row + x] = blend_pixel(dst[dst_row + x], fg, alpha);
+        }
+    }
 }
 
 pub struct Status {
@@ -245,6 +931,7 @@ impl Status {
         let (label, tint) = match (reminder.session, reminder.phase) {
             (Session::Rest, Phase::Due) => ("休息已结束 · 等待开始专注", MINT),
             (Session::Rest, _) => ("起身休息中 · 剩余休息时间", MINT),
+            (_, Phase::Idle) => ("久坐专注 · 等待开始", MINT),
             (_, Phase::Paused { .. }) => ("久坐专注 · 已暂停", MUTED),
             (_, Phase::Due) => ("专注已结束 · 起来活动一下", WARM),
             _ => ("久坐专注中 · 距离休息", MINT),
@@ -284,11 +971,12 @@ pub(crate) struct FullClock {
     width: i32,
     height: i32,
     dpi: u32,
-    seconds: bool,
     digits: Digits,
     label: Font,
-    cards: Vec<FullCard>,
-    status: Option<(&'static str, u64)>,
+    deck: CardDeck,
+    card_buffer: Dib,
+    status_buffer: Dib,
+    status: Option<(&'static str, u32, u64, i32)>,
 }
 
 impl FullClock {
@@ -296,61 +984,68 @@ impl FullClock {
         self.width == client.right
             && self.height == client.bottom
             && self.dpi == dpi
-            && self.seconds == seconds
+            && self.deck.seconds == seconds
     }
 
     pub fn new(client: RECT, dpi: u32, seconds: bool) -> io::Result<Self> {
-        let mut cards: Vec<_> = cards(
-            full_row(client, seconds),
-            (client.right / 64).max(4),
-            seconds,
-        )
-        .map(|rect| FullCard {
-            rect,
-            current: None,
-            previous: None,
-            invalidation: None,
-        })
-        .collect();
-        let rect = cards[0].rect;
-        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        let surface = Dib::new(width, height)?;
-        let font_size = (height * 93 / 100).min(width * 73 / 100).max(1);
-        let digits = Digits::new(surface.dc, 96, font_size)?;
-        cards[0].current = Some(CardImage {
-            surface,
-            value: None,
-        });
+        let row = full_row(client, seconds);
+        let gap = (client.right / 64).max(4);
+        let card_height = row.bottom - row.top;
+        let theme = CardTheme {
+            upper: 0x1e1e1e,
+            lower: 0x191919,
+            digit: 0xeeeeee,
+            hinge: FULL_HINGE,
+            hinge_height: (card_height / 190).max(1),
+            corner_radius: (card_height / 12).max(2) as f32,
+        };
+        let deck = CardDeck::new(row, gap, seconds, theme);
+        let card_buffer = Dib::new(deck.width, deck.height)?;
+        let font_size = (deck.height * 93 / 100).min(deck.width * 73 / 100).max(1);
+        let digits = Digits::new(card_buffer.dc, 96, font_size)?;
+        let area = status_area(client, dpi);
+        let status_buffer = Dib::new(client.right, (area.bottom - area.top).max(1))?;
         Ok(Self {
             width: client.right,
             height: client.bottom,
             dpi,
-            seconds,
             digits,
             label: Font::new(dpi, 14, FW_NORMAL)?,
-            cards,
+            deck,
+            card_buffer,
+            status_buffer,
             status: None,
         })
     }
 
-    pub fn invalidate(&mut self, hwnd: HWND, client: RECT, face: Face, status: Status) {
-        for (card, (previous, current)) in self.cards.iter_mut().zip(face.values()) {
-            let flap = if previous != current {
-                face.local.wMilliseconds.min(FLIP_MS)
-            } else {
-                FLIP_MS
-            };
-            let frame = (current, flap);
-            if card.invalidation != Some(frame) {
+    pub fn invalidate(
+        &mut self,
+        hwnd: HWND,
+        client: RECT,
+        flips: [CardFlip; 3],
+        reminder: Reminder,
+        now: u64,
+    ) -> bool {
+        let mut dirty = false;
+        for (card, flip) in self.deck.cards.iter_mut().zip(flips) {
+            let animating = flip.is_animating();
+            let state = (flip.before, flip.current, animating);
+            if animating || card.invalidation != Some(state) {
                 unsafe { InvalidateRect(hwnd, &card.rect, 0) };
-                card.invalidation = Some(frame);
+                card.invalidation = Some(state);
+                dirty = true;
             }
         }
-        let signature = (status.label, status.seconds);
+        let status = Status::new(reminder, now);
+        let (value, total) = reminder.progress(now);
+        let progress_px = (client.right as u64 * value / total) as i32;
+        let signature = (status.label, status.tint, status.seconds, progress_px);
         if self.status != Some(signature) {
             unsafe { InvalidateRect(hwnd, &status_area(client, self.dpi), 0) };
             self.status = Some(signature);
+            dirty = true;
         }
+        dirty
     }
 
     pub fn draw(
@@ -358,50 +1053,84 @@ impl FullClock {
         dc: HDC,
         client: RECT,
         dirty: RECT,
-        face: Face,
+        flips: [CardFlip; 3],
         reminder: Reminder,
         now: u64,
     ) -> io::Result<()> {
-        let whole = dirty.left == 0
-            && dirty.top == 0
-            && dirty.right == client.right
-            && dirty.bottom == client.bottom;
-        // During timer updates the paint region contains only whole cards and/or the footer.
-        // On exposure, erase just the exposed background outside those cached surfaces.
-        if whole
-            || !self.cards.iter().any(|card| contains(card.rect, dirty))
-                && dirty.top < status_area(client, self.dpi).top
+        let area = status_area(client, self.dpi);
         {
+            let _saved = Clip::new(dc, dirty)?;
+            for card in &self.deck.cards {
+                unsafe {
+                    ExcludeClipRect(
+                        dc,
+                        card.rect.left,
+                        card.rect.top,
+                        card.rect.right,
+                        card.rect.bottom,
+                    );
+                }
+            }
+            unsafe {
+                ExcludeClipRect(dc, area.left, area.top, area.right, area.bottom);
+            }
             fill(dc, dirty, BACKGROUND)?;
         }
-        for (card, (previous, current)) in self.cards.iter_mut().zip(face.values()) {
-            let rect = card.rect;
+
+        let card_width = self.deck.width;
+        let card_height = self.deck.height;
+        for index in 0..self.deck.cards.len() {
+            let rect = self.deck.cards[index].rect;
             if intersects(rect, dirty) && unsafe { RectVisible(dc, &rect) } != 0 {
-                card.draw(
-                    dc,
+                self.card_buffer.pixels().fill(BACKGROUND);
+                self.deck.draw_card(
+                    index,
+                    self.card_buffer.pixels(),
+                    card_width as usize,
+                    0,
+                    0,
                     &self.digits,
-                    previous,
-                    current,
-                    face.local.wMilliseconds,
+                    flips[index],
                 )?;
+                ok(unsafe {
+                    BitBlt(
+                        dc,
+                        rect.left,
+                        rect.top,
+                        card_width,
+                        card_height,
+                        self.card_buffer.dc,
+                        0,
+                        0,
+                        SRCCOPY,
+                    )
+                })?;
             }
         }
-        let area = status_area(client, self.dpi);
+
         if intersects(area, dirty) && unsafe { RectVisible(dc, &area) } != 0 {
-            self.draw_status(dc, client, reminder, now)?;
+            self.draw_status(dc, area, reminder, now)?;
         }
         Ok(())
     }
 
-    fn draw_status(&self, dc: HDC, client: RECT, reminder: Reminder, now: u64) -> io::Result<()> {
+    fn draw_status(&self, dc: HDC, area: RECT, reminder: Reminder, now: u64) -> io::Result<()> {
+        let width = area.right - area.left;
+        let height = area.bottom - area.top;
+        let buf_dc = self.status_buffer.dc;
+        let local = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
         let status = Status::new(reminder, now);
-        let area = status_area(client, self.dpi);
-        fill(dc, area, BACKGROUND)?;
+        fill(buf_dc, local, BACKGROUND)?;
         let track = scale(3, self.dpi);
         let rect = RECT {
-            top: area.top,
-            bottom: client.bottom - track,
-            ..client
+            top: 0,
+            bottom: height - track,
+            ..local
         };
         let label = format!(
             "{}   {:02}:{:02}",
@@ -416,21 +1145,26 @@ impl FullClock {
             (_, Phase::Paused { .. }) => 0x8e8e8e,
             _ => BLUE,
         };
-        draw_text(dc, &self.label, rect, &text, 0xa7a7a7)?;
+        draw_text(buf_dc, &self.label, rect, &text, 0xa7a7a7)?;
         let bar = RECT {
-            top: client.bottom - track,
-            ..client
+            top: height - track,
+            ..local
         };
-        fill(dc, bar, 0x202020)?;
+        fill(buf_dc, bar, 0x202020)?;
         let (value, total) = reminder.progress(now);
         fill(
-            dc,
+            buf_dc,
             RECT {
-                right: (client.right as u64 * value / total) as i32,
+                right: (width as u64 * value / total) as i32,
                 ..bar
             },
             tint,
-        )
+        )?;
+        ok(unsafe {
+            BitBlt(
+                dc, area.left, area.top, width, height, buf_dc, 0, 0, SRCCOPY,
+            )
+        })
     }
 }
 
@@ -438,156 +1172,36 @@ fn intersects(a: RECT, b: RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-fn contains(outer: RECT, inner: RECT) -> bool {
-    outer.left <= inner.left
-        && outer.top <= inner.top
-        && outer.right >= inner.right
-        && outer.bottom >= inner.bottom
-}
-
-struct FullCard {
-    rect: RECT,
-    current: Option<CardImage>,
-    previous: Option<CardImage>,
-    invalidation: Option<(u32, u16)>,
-}
-
 struct CardImage {
-    surface: Dib,
+    pixels: Vec<u32>,
     value: Option<u32>,
 }
 
 impl CardImage {
     fn prepare(
         image: &mut Option<Self>,
-        rect: RECT,
+        width: i32,
+        height: i32,
         digits: &Digits,
         number: u32,
-    ) -> io::Result<HDC> {
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
+        theme: CardTheme,
+    ) {
+        let len = (width * height).max(0) as usize;
         if image.is_none() {
             *image = Some(Self {
-                surface: Dib::new(width, height)?,
+                pixels: vec![0; len],
                 value: None,
             });
         }
         let image = image.as_mut().unwrap();
-        let dc = image.surface.dc;
         if image.value != Some(number) {
-            let local = RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            };
-            let radius = (height / 6).max(2);
-            let middle = height / 2;
-            fill(dc, local, BACKGROUND)?;
-            rounded(dc, local, radius, 0x191919)?;
-            {
-                let _clip = Clip::new(
-                    dc,
-                    RECT {
-                        bottom: middle,
-                        ..local
-                    },
-                )?;
-                rounded(dc, local, radius, 0x1e1e1e)?;
-            }
-            digits.draw(dc, local, number, 0xeeeeee)?;
-            fill(
-                dc,
-                RECT {
-                    top: middle,
-                    bottom: middle + (height / 190).max(1),
-                    ..local
-                },
-                FULL_HINGE,
-            )?;
+            let w = width as usize;
+            let mid = (height / 2) as usize;
+            image.pixels[..mid * w].fill(theme.upper);
+            image.pixels[mid * w..].fill(theme.lower);
+            digits.draw_into(&mut image.pixels, width, height, number, theme.digit);
             image.value = Some(number);
         }
-        Ok(dc)
-    }
-}
-
-impl FullCard {
-    fn draw(
-        &mut self,
-        target: HDC,
-        digits: &Digits,
-        before: u32,
-        value: u32,
-        elapsed: u16,
-    ) -> io::Result<()> {
-        let rect = self.rect;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        let mid = height / 2;
-        let animating = before != value && elapsed < FLIP_MS;
-        if animating
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|image| image.value == Some(before))
-        {
-            std::mem::swap(&mut self.current, &mut self.previous);
-        }
-        let current = CardImage::prepare(&mut self.current, rect, digits, value)?;
-        if !animating {
-            return ok(unsafe {
-                BitBlt(
-                    target, rect.left, rect.top, width, height, current, 0, 0, SRCCOPY,
-                )
-            });
-        }
-
-        let previous = CardImage::prepare(&mut self.previous, rect, digits, before)?;
-        unsafe {
-            ok(BitBlt(
-                target, rect.left, rect.top, width, mid, current, 0, 0, SRCCOPY,
-            ))?;
-            ok(BitBlt(
-                target,
-                rect.left,
-                rect.top + mid,
-                width,
-                height - mid,
-                previous,
-                0,
-                mid,
-                SRCCOPY,
-            ))?;
-            let half = i32::from(FLIP_MS / 2);
-            let (image, y, source_height, flap) = if i32::from(elapsed) < half {
-                (previous, 0, mid, mid * (half - i32::from(elapsed)) / half)
-            } else {
-                (
-                    current,
-                    mid,
-                    height - mid,
-                    (height - mid) * (i32::from(elapsed) - half) / half,
-                )
-            };
-            if flap > 0 {
-                let top = rect.top + mid - if y == 0 { flap } else { 0 };
-                SetStretchBltMode(target, COLORONCOLOR);
-                ok(StretchBlt(
-                    target,
-                    rect.left,
-                    top,
-                    width,
-                    flap,
-                    image,
-                    0,
-                    y,
-                    width,
-                    source_height,
-                    SRCCOPY,
-                ))?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -619,24 +1233,6 @@ fn fill(dc: HDC, rect: RECT, rgb: u32) -> io::Result<()> {
     unsafe {
         SetDCBrushColor(dc, colorref(rgb));
         ok(FillRect(dc, &rect, GetStockObject(DC_BRUSH)))
-    }
-}
-
-fn rounded(dc: HDC, rect: RECT, radius: i32, rgb: u32) -> io::Result<()> {
-    let _saved = Clip::new(dc, rect)?;
-    unsafe {
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        SetDCBrushColor(dc, colorref(rgb));
-        ok(RoundRect(
-            dc,
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            radius,
-            radius,
-        ))
     }
 }
 
@@ -679,6 +1275,16 @@ pub fn is_blank(client: RECT, seconds: bool, point: POINT, dpi: u32) -> bool {
 mod tests {
     use super::*;
 
+    fn local_time(hour: u16, minute: u16, second: u16, ms: u16) -> SYSTEMTIME {
+        SYSTEMTIME {
+            wHour: hour,
+            wMinute: minute,
+            wSecond: second,
+            wMilliseconds: ms,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn glyphs_of_different_widths_share_a_fixed_cell_center() {
         let cell_left = 100;
@@ -698,6 +1304,154 @@ mod tests {
         assert_eq!(
             wide_origin + wide_left + wide_width / 2,
             cell_left + cell_width / 2
+        );
+    }
+
+    #[test]
+    fn flip_tracker_starts_and_settles_multiple_digits_in_sync() {
+        let mut tracker = FlipTracker::new();
+        let t0 = Instant::now();
+        let first = tracker.sample(local_time(23, 59, 59, 100), true, t0);
+        assert!(first.iter().all(|flip| !flip.is_animating()));
+
+        let t1 = t0 + Duration::from_millis(900);
+        let rollover = tracker.sample(local_time(0, 0, 0, 0), true, t1);
+        assert_eq!(
+            rollover,
+            [
+                CardFlip {
+                    before: 23,
+                    current: 0,
+                    progress: 0.0
+                },
+                CardFlip {
+                    before: 59,
+                    current: 0,
+                    progress: 0.0
+                },
+                CardFlip {
+                    before: 59,
+                    current: 0,
+                    progress: 0.0
+                },
+            ]
+        );
+        assert!(rollover.iter().all(|flip| flip.is_animating()));
+
+        let mid = tracker.sample(local_time(0, 0, 0, 180), true, t1 + FLIP_DURATION / 2);
+        assert!(mid.iter().all(|flip| (flip.progress - 0.5).abs() < 1e-4));
+
+        let settled = tracker.sample(local_time(0, 0, 0, 360), true, t1 + FLIP_DURATION);
+        assert!(settled.iter().all(|flip| !flip.is_animating()));
+        assert_eq!(settled[0].before, 0);
+        assert_eq!(settled[1].before, 0);
+        assert_eq!(settled[2].before, 0);
+    }
+
+    #[test]
+    fn flip_tracker_skips_seconds_when_hidden() {
+        let mut tracker = FlipTracker::new();
+        let t0 = Instant::now();
+        tracker.sample(local_time(12, 34, 58, 0), false, t0);
+        let tick = tracker.sample(
+            local_time(12, 34, 59, 0),
+            false,
+            t0 + Duration::from_secs(1),
+        );
+        assert!(tick.iter().all(|flip| !flip.is_animating()));
+
+        let minute_rollover =
+            tracker.sample(local_time(12, 35, 0, 0), false, t0 + Duration::from_secs(2));
+        assert!(!minute_rollover[0].is_animating());
+        assert!(minute_rollover[1].is_animating());
+        assert!(!minute_rollover[2].is_animating());
+    }
+
+    #[test]
+    fn compose_card_produces_expected_halves_and_rounded_corners() {
+        let (w, h) = (20, 20);
+        let mask = rounded_mask(w, h, 4.0);
+        let theme = CardTheme {
+            upper: 0x203040,
+            lower: 0x102030,
+            digit: WHITE,
+            hinge: 0x050505,
+            hinge_height: 1,
+            corner_radius: 4.0,
+        };
+        let before = vec![0xaa_aaaa; (w * h) as usize];
+        let current = vec![0x55_5555; (w * h) as usize];
+        let mut acc = RowAccum::new(w as usize);
+
+        let mut dst = vec![0xff_0000; (w * h) as usize];
+        compose_card(
+            &mut dst, w as usize, 0, 0, w, h, &mask, &before, &current, 1.0, theme, &mut acc,
+        );
+        assert_eq!(dst[0], 0xff_0000);
+        assert_eq!(dst[(5 * w + 10) as usize], 0x55_5555);
+        assert_eq!(dst[(10 * w + 10) as usize], 0x05_0505);
+
+        dst.fill(0xff_0000);
+        compose_card(
+            &mut dst, w as usize, 0, 0, w, h, &mask, &before, &current, 0.25, theme, &mut acc,
+        );
+        assert_eq!(dst[(w + 10) as usize], 0x55_5555);
+        assert_ne!(dst[(8 * w + 10) as usize], 0x55_5555);
+        assert_eq!(dst[(15 * w + 10) as usize], 0xaa_aaaa);
+
+        dst.fill(0xff_0000);
+        compose_card(
+            &mut dst, w as usize, 0, 0, w, h, &mask, &before, &current, 0.75, theme, &mut acc,
+        );
+        assert_eq!(dst[(5 * w + 10) as usize], 0x55_5555);
+        assert_ne!(dst[(12 * w + 10) as usize], 0xaa_aaaa);
+        assert_eq!(dst[(18 * w + 10) as usize], 0xaa_aaaa);
+    }
+
+    #[test]
+    fn analytical_rasterizer_antialiases_edges_and_holes() {
+        let (w, h) = (24, 24);
+        let contours = vec![
+            vec![
+                (12.0, 2.0),
+                (22.0, 12.0),
+                (12.0, 22.0),
+                (2.0, 12.0),
+                (12.0, 2.0),
+            ],
+            vec![
+                (12.0, 8.0),
+                (8.0, 12.0),
+                (12.0, 16.0),
+                (16.0, 12.0),
+                (12.0, 8.0),
+            ],
+        ];
+        let bitmap = rasterize_contours(&contours, w, h);
+        assert_eq!(bitmap[0], 0);
+        assert_eq!(bitmap[(5 * w + 12) as usize], 255);
+        assert_eq!(bitmap[(12 * w + 12) as usize], 0);
+        assert!(bitmap.iter().any(|&a| (1..=254).contains(&a)));
+    }
+
+    #[test]
+    fn fullscreen_digits_have_smooth_antialiased_edges() {
+        let dib = Dib::new(16, 16).unwrap();
+        let digits = Digits::new(dib.dc, 96, 400).unwrap();
+        for glyph in &digits.glyphs {
+            assert!(glyph.width > 20 && glyph.height > 200);
+            assert!(glyph.alpha.contains(&255));
+        }
+        let mut seen = [false; 256];
+        for &alpha in &digits.glyphs[0].alpha {
+            if (1..=254).contains(&alpha) {
+                seen[usize::from(alpha)] = true;
+            }
+        }
+        let distinct_mid = seen.into_iter().filter(|&flag| flag).count();
+        assert!(
+            distinct_mid >= 10,
+            "expected smooth grayscale AA levels, got {distinct_mid}"
         );
     }
 }

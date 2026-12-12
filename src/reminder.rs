@@ -4,6 +4,7 @@ pub const MAX_SECONDS: u32 = 180 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
+    Idle,
     Running { deadline_ms: u64 },
     Paused { remaining_ms: u64 },
     Due,
@@ -33,12 +34,24 @@ impl Reminder {
         reminder
     }
 
+    pub fn idle(seconds: u32, session: Session) -> Self {
+        Self {
+            seconds,
+            session,
+            phase: Phase::Idle,
+        }
+    }
+
     pub fn duration_ms(self) -> u64 {
         u64::from(self.seconds) * 1000
     }
 
     pub fn rest_finished(self) -> bool {
         self.session == Session::Rest && self.phase == Phase::Due
+    }
+
+    pub fn waiting_for_focus(self) -> bool {
+        self.rest_finished() || (self.session == Session::Focus && self.phase == Phase::Idle)
     }
 
     pub fn progress(self, now_ms: u64) -> (u64, u64) {
@@ -53,6 +66,7 @@ impl Reminder {
 
     pub fn remaining_ms(self, now_ms: u64) -> u64 {
         match self.phase {
+            Phase::Idle => self.duration_ms(),
             Phase::Running { deadline_ms } => deadline_ms.saturating_sub(now_ms),
             Phase::Paused { remaining_ms } => remaining_ms,
             Phase::Due => 0,
@@ -81,7 +95,7 @@ impl Reminder {
                     deadline_ms: now_ms + remaining_ms,
                 };
             }
-            Phase::Due => self.restart(now_ms),
+            Phase::Idle | Phase::Due => self.restart(now_ms),
         }
     }
 
@@ -135,5 +149,19 @@ mod tests {
         assert_eq!(rest.progress(2500), (7500, 10_000));
         assert!(rest.update(10_000));
         assert_eq!(rest.progress(12_000), (0, 10_000));
+    }
+
+    #[test]
+    fn idle_reminder_waits_until_started() {
+        let mut reminder = Reminder::idle(60, Session::Focus);
+        assert!(reminder.waiting_for_focus());
+        assert!(!reminder.update(100_000));
+        assert_eq!(reminder.remaining_ms(100_000), 60_000);
+        assert_eq!(reminder.progress(100_000), (0, 60_000));
+
+        reminder.toggle(100_000);
+        assert!(!reminder.waiting_for_focus());
+        assert!(!reminder.update(159_999));
+        assert!(reminder.update(160_000));
     }
 }

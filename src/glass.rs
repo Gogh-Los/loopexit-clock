@@ -10,7 +10,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows_sys::w;
 
-use crate::flip::{Digits, Face, Status};
+use crate::flip::{CardDeck, CardFlip, CardTheme, Digits, Face, Status};
 use crate::reminder::{Phase, Reminder, Session};
 
 pub const WIDTH: i32 = 424;
@@ -41,7 +41,10 @@ pub enum Control {
 }
 
 fn actions(reminder: Reminder) -> (Option<Box2>, Box2) {
-    if reminder.session == Session::Rest || reminder.phase == Phase::Due {
+    if reminder.session == Session::Rest
+        || reminder.phase == Phase::Due
+        || reminder.phase == Phase::Idle
+    {
         (None, Box2::new(42, 249, 339, 28))
     } else {
         (Some(TOGGLE), SESSION)
@@ -50,7 +53,7 @@ fn actions(reminder: Reminder) -> (Option<Box2>, Box2) {
 
 pub fn control_at(x: i32, y: i32, dpi: u32, reminder: Reminder) -> Option<Control> {
     let (toggle, session) = actions(reminder);
-    let session_control = if reminder.rest_finished() {
+    let session_control = if reminder.waiting_for_focus() {
         Control::Toggle
     } else {
         Control::Session
@@ -266,12 +269,30 @@ impl Layer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChromeKey {
+    month: u16,
+    day: u16,
+    weekday: u16,
+    pinned: bool,
+    progress_width: i32,
+    status_label: &'static str,
+    status_tint: u32,
+    status_seconds: u64,
+    toggle_label: Option<&'static str>,
+    action_label: &'static str,
+}
+
 pub struct Glass {
     pub dpi: u32,
     layer: Layer,
     clock: Digits,
     label: Font,
     small: Font,
+    deck: Option<CardDeck>,
+    chrome: Vec<u32>,
+    chrome_key: Option<ChromeKey>,
+    last_cards: Option<(bool, [CardFlip; 3])>,
 }
 
 impl Glass {
@@ -284,44 +305,41 @@ impl Glass {
             clock,
             label: Font::for_layer(dpi, 16, FW_SEMIBOLD)?,
             small: Font::for_layer(dpi, 13, FW_NORMAL)?,
+            deck: None,
+            chrome: Vec::new(),
+            chrome_key: None,
+            last_cards: None,
         })
     }
 
+    pub fn reset_cache(&mut self) {
+        self.chrome_key = None;
+        self.last_cards = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         hwnd: HWND,
         face: Face,
+        flips: [CardFlip; 3],
         reminder: Reminder,
         now_ms: u64,
         pinned: bool,
+        force: bool,
     ) -> io::Result<()> {
-        self.layer.reset();
         let (value, total) = reminder.progress(now_ms);
         let status = Status::new(reminder, now_ms);
         let width = (value * TRACK.width as u64 / total) as i32;
-        if width > 0 {
-            self.layer.paint_box(Box2 { width, ..TRACK }, status.tint);
-        }
-        if pinned {
-            self.layer.paint_box(Box2::new(346, 28, 5, 5), MINT);
-        }
         let (toggle, session) = actions(reminder);
-        if let Some(toggle) = toggle {
-            self.layer.paint_box(toggle, 0x476175);
-        }
-        self.layer.paint_box(session, 0x9bead7);
-
-        let day = ["日", "一", "二", "三", "四", "五", "六"][usize::from(face.local.wDayOfWeek)];
-        let date = Text::format(format_args!(
-            "{}月{}日 · 星期{}",
-            face.local.wMonth, face.local.wDay, day
-        ));
-        let countdown = Text::format(format_args!(
-            "{:02}:{:02}",
-            status.seconds / 60,
-            status.seconds % 60
-        ));
-        let action = if reminder.rest_finished() {
+        let toggle_label = toggle.map(|_| {
+            if matches!(reminder.phase, Phase::Paused { .. }) {
+                "继续"
+            } else {
+                "暂停"
+            }
+        });
+        let action = if reminder.waiting_for_focus() {
             "开始专注"
         } else if reminder.session == Session::Rest {
             "提前结束休息"
@@ -329,41 +347,106 @@ impl Glass {
             "我已起身"
         };
 
-        face.draw(
-            self.layer.dib.dc,
-            Box2::new(32, 80, 360, 98).physical(self.dpi),
-            &self.clock,
-            scale(10, self.dpi),
-            scale(16, self.dpi),
-        )?;
-        self.layer
-            .text(&self.label, 61, 29, &Text::from("LoopExit"), WHITE)?;
-        self.layer.text(&self.small, 33, 58, &date, MUTED)?;
-        self.layer
-            .text(&self.label, 42, 202, &Text::from(status.label), WHITE)?;
-        self.layer.aligned_text(
-            Box2::new(319, 202, 62, 22),
-            &countdown,
-            status.tint,
-            DT_RIGHT,
-            &self.label,
-        )?;
-        if let Some(bounds) = toggle {
-            let label = if matches!(reminder.phase, Phase::Paused { .. }) {
-                "继续"
-            } else {
-                "暂停"
-            };
-            self.layer
-                .aligned_text(bounds, &Text::from(label), WHITE, DT_CENTER, &self.small)?;
+        let chrome_key = ChromeKey {
+            month: face.local.wMonth,
+            day: face.local.wDay,
+            weekday: face.local.wDayOfWeek,
+            pinned,
+            progress_width: width,
+            status_label: status.label,
+            status_tint: status.tint,
+            status_seconds: status.seconds,
+            toggle_label,
+            action_label: action,
+        };
+        let cards_key = (face.seconds, flips);
+        if !force && self.chrome_key == Some(chrome_key) && self.last_cards == Some(cards_key) {
+            return Ok(());
         }
-        self.layer.aligned_text(
-            session,
-            &Text::from(action),
-            0x122e2a,
-            DT_CENTER,
-            &self.small,
-        )?;
+
+        if self.chrome_key != Some(chrome_key) {
+            self.layer.reset();
+            if width > 0 {
+                self.layer.paint_box(Box2 { width, ..TRACK }, status.tint);
+            }
+            if pinned {
+                self.layer.paint_box(Box2::new(346, 28, 5, 5), MINT);
+            }
+            if let Some(toggle) = toggle {
+                self.layer.paint_box(toggle, 0x476175);
+            }
+            self.layer.paint_box(session, 0x9bead7);
+
+            let day =
+                ["日", "一", "二", "三", "四", "五", "六"][usize::from(face.local.wDayOfWeek)];
+            let date = Text::format(format_args!(
+                "{}月{}日 · 星期{}",
+                face.local.wMonth, face.local.wDay, day
+            ));
+            let countdown = Text::format(format_args!(
+                "{:02}:{:02}",
+                status.seconds / 60,
+                status.seconds % 60
+            ));
+
+            self.layer
+                .text(&self.label, 61, 29, &Text::from("LoopExit"), WHITE)?;
+            self.layer.text(&self.small, 33, 58, &date, MUTED)?;
+            self.layer
+                .text(&self.label, 42, 202, &Text::from(status.label), WHITE)?;
+            self.layer.aligned_text(
+                Box2::new(319, 202, 62, 22),
+                &countdown,
+                status.tint,
+                DT_RIGHT,
+                &self.label,
+            )?;
+            if let (Some(bounds), Some(label)) = (toggle, toggle_label) {
+                self.layer.aligned_text(
+                    bounds,
+                    &Text::from(label),
+                    WHITE,
+                    DT_CENTER,
+                    &self.small,
+                )?;
+            }
+            self.layer.aligned_text(
+                session,
+                &Text::from(action),
+                0x122e2a,
+                DT_CENTER,
+                &self.small,
+            )?;
+
+            let pixels = self.layer.dib.pixels_ref();
+            self.chrome.resize(pixels.len(), 0);
+            self.chrome.copy_from_slice(pixels);
+            self.chrome_key = Some(chrome_key);
+        } else {
+            self.layer.dib.pixels().copy_from_slice(&self.chrome);
+        }
+
+        if self
+            .deck
+            .as_ref()
+            .is_none_or(|deck| deck.seconds != face.seconds)
+        {
+            self.deck = Some(CardDeck::new(
+                Box2::new(32, 80, 360, 98).physical(self.dpi),
+                scale(10, self.dpi),
+                face.seconds,
+                CardTheme::glass(self.dpi),
+            ));
+        }
+        if let Some(deck) = self.deck.as_mut() {
+            deck.draw_into(
+                self.layer.dib.pixels(),
+                self.layer.width as usize,
+                &self.clock,
+                flips,
+            )?;
+        }
+        self.last_cards = Some(cards_key);
 
         self.layer.present(hwnd)
     }
@@ -610,9 +693,14 @@ impl Dib {
         Ok(dib)
     }
 
-    fn pixels(&mut self) -> &mut [u32] {
+    pub(crate) fn pixels(&mut self) -> &mut [u32] {
         // The bitmap owns this buffer. The caller flushes any batched GDI writes before reading it.
         unsafe { slice::from_raw_parts_mut(self.pixels, self.len) }
+    }
+
+    pub(crate) fn pixels_ref(&self) -> &[u32] {
+        // The bitmap owns this buffer. The caller flushes any batched GDI writes before reading it.
+        unsafe { slice::from_raw_parts(self.pixels, self.len) }
     }
 }
 

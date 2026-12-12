@@ -2,10 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
 };
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -23,7 +25,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
-use crate::flip::{self, Face, FullClock, Status};
+use crate::flip::{self, Face, FlipTracker, FullClock};
 use crate::glass::{self, Control, Glass};
 use crate::reminder::{MAX_SECONDS, Phase, Reminder, Session};
 use crate::settings::{self, Settings};
@@ -74,13 +76,14 @@ pub fn run() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let app = App {
-        reminder: Cell::new(Reminder::new(settings.focus, Session::Focus, awake_ms())),
+        reminder: Cell::new(Reminder::idle(settings.focus, Session::Focus)),
         settings: Cell::new(settings),
         fullscreen: Cell::new(None),
         panel: RefCell::new(None),
         panel_return: Cell::new(None),
         full_clock: RefCell::new(None),
         glass: RefCell::new(None),
+        clock: RefCell::new(FlipTracker::new()),
         icon,
         hand,
         taskbar_created,
@@ -100,14 +103,32 @@ pub fn run() -> io::Result<()> {
 
     let mut message = MSG::default();
     loop {
-        match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
-            -1 => return Err(io::Error::last_os_error()),
-            0 => return app.error.take().map_or(Ok(()), Err),
-            _ => unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            },
-        };
+        if app.animating(hwnd) {
+            while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                if message.message == WM_QUIT {
+                    return app.error.take().map_or(Ok(()), Err);
+                }
+                unsafe {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            if app.animating(hwnd) {
+                if unsafe { DwmFlush() } != 0 {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+                app.refresh(hwnd, false)?;
+            }
+        } else {
+            match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => return app.error.take().map_or(Ok(()), Err),
+                _ => unsafe {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                },
+            }
+        }
     }
 }
 
@@ -153,13 +174,15 @@ fn apply_timer_command(
     now: u64,
 ) -> Option<Reminder> {
     match command {
-        RESTART if !timer.rest_finished() => {
+        RESTART if !timer.waiting_for_focus() => {
             timer = Reminder::new(settings.focus, Session::Focus, now);
         }
-        SWITCH_SESSION if timer.session == Session::Focus => {
+        SWITCH_SESSION if timer.session == Session::Focus && timer.phase != Phase::Idle => {
             timer = Reminder::new(settings.rest, Session::Rest, now);
         }
-        SWITCH_SESSION if !timer.rest_finished() => timer.phase = Phase::Due,
+        SWITCH_SESSION if timer.session == Session::Rest && !timer.rest_finished() => {
+            timer.phase = Phase::Due
+        }
         START_OR_PAUSE if was_due => {
             timer = match timer.session {
                 Session::Focus => Reminder::new(settings.rest, Session::Rest, now),
@@ -182,6 +205,7 @@ struct App {
     panel_return: Cell<Option<RECT>>,
     full_clock: RefCell<Option<FullClock>>,
     glass: RefCell<Option<Glass>>,
+    clock: RefCell<FlipTracker>,
     icon: HICON,
     hand: HCURSOR,
     taskbar_created: u32,
@@ -192,6 +216,14 @@ struct App {
 }
 
 impl App {
+    fn animating(&self, hwnd: HWND) -> bool {
+        if !self.ready.get() || !visible(hwnd) || self.panel_return.get().is_some() {
+            return false;
+        }
+        let face = self.face();
+        self.clock.borrow().needs_vsync(face.local, face.seconds)
+    }
+
     fn refresh(&self, hwnd: HWND, draw: bool) -> io::Result<()> {
         let now = awake_ms();
         let reminder = self.update_reminder(hwnd, now);
@@ -206,22 +238,35 @@ impl App {
             if self.panel_return.get().is_some() {
                 self.draw_panel(hwnd, dpi)?;
             } else if self.fullscreen.get().is_some() {
-                clock_delay = Some(face.next_frame(16));
+                let flips =
+                    self.clock
+                        .borrow_mut()
+                        .sample(face.local, face.seconds, Instant::now());
+                clock_delay = Some(self.clock.borrow().next_delay(face.local, face.seconds));
                 let mut client = RECT::default();
                 glass::ok(unsafe { GetClientRect(hwnd, &mut client) })?;
-                if let Ok(mut full) = self.full_clock.try_borrow_mut()
+                let dirty = if let Ok(mut full) = self.full_clock.try_borrow_mut()
                     && let Some(full) = prepare_full(hwnd, &mut full, client, dpi, face.seconds)?
                 {
-                    full.invalidate(hwnd, client, face, Status::new(reminder, now));
+                    full.invalidate(hwnd, client, flips, reminder, now)
+                } else {
+                    false
+                };
+                if dirty {
+                    unsafe { UpdateWindow(hwnd) };
                 }
             } else if let Ok(mut surface) = self.glass.try_borrow_mut() {
-                clock_delay = Some(face.next_frame(32));
+                let flips =
+                    self.clock
+                        .borrow_mut()
+                        .sample(face.local, face.seconds, Instant::now());
+                clock_delay = Some(self.clock.borrow().next_delay(face.local, face.seconds));
                 // Synchronous window messages can reenter while presenting the surface.
                 if surface.as_ref().is_none_or(|glass| glass.dpi != dpi) {
                     *surface = Some(Glass::new(dpi)?);
                 }
                 if let Some(glass) = surface.as_mut() {
-                    glass.draw(hwnd, face, reminder, now, self.pinned.get())?;
+                    glass.draw(hwnd, face, flips, reminder, now, self.pinned.get(), draw)?;
                 }
             }
         }
@@ -313,6 +358,11 @@ impl App {
         } else {
             self.full_clock.borrow_mut().take();
         }
+        if let Ok(mut glass) = self.glass.try_borrow_mut()
+            && let Some(glass) = glass.as_mut()
+        {
+            glass.reset_cache();
+        }
         self.refresh(hwnd, true)
     }
 
@@ -322,6 +372,11 @@ impl App {
         }
         if self.fullscreen.get().is_some() {
             self.fullscreen(hwnd)?;
+        }
+        if let Ok(mut glass) = self.glass.try_borrow_mut()
+            && let Some(glass) = glass.as_mut()
+        {
+            glass.reset_cache();
         }
 
         let mut rect = RECT::default();
@@ -413,10 +468,15 @@ impl App {
                     (previous.focus, updated.focus)
                 };
                 if before != after && timer.phase != Phase::Due {
-                    let mut replacement = Reminder::new(after, timer.session, now);
-                    if matches!(timer.phase, Phase::Paused { .. }) {
-                        replacement.toggle(now);
-                    }
+                    let replacement = if timer.phase == Phase::Idle {
+                        Reminder::idle(after, timer.session)
+                    } else {
+                        let mut replacement = Reminder::new(after, timer.session, now);
+                        if matches!(timer.phase, Phase::Paused { .. }) {
+                            replacement.toggle(now);
+                        }
+                        replacement
+                    };
                     self.reminder.set(replacement);
                 }
             }
@@ -436,7 +496,7 @@ impl App {
                 )
             })?;
         }
-        self.refresh(hwnd, false)
+        self.refresh(hwnd, true)
     }
 
     fn panel_command(&self, hwnd: HWND, control: SettingControl) -> io::Result<()> {
@@ -618,6 +678,7 @@ impl App {
     }
 
     fn show(&self, hwnd: HWND) -> io::Result<()> {
+        self.clock.borrow_mut().reset();
         self.refresh(hwnd, true)?;
         unsafe {
             ShowWindow(hwnd, SW_SHOW);
@@ -697,17 +758,17 @@ impl App {
     fn show_menu(&self, hwnd: HWND, point: POINT) -> io::Result<()> {
         let menu = Menu::new()?;
         let reminder = self.update_reminder(hwnd, awake_ms());
-        if reminder.session == Session::Focus && reminder.phase != Phase::Due {
-            let action = if matches!(reminder.phase, Phase::Paused { .. }) {
-                w!("继续专注\t空格")
-            } else {
-                w!("暂停专注\t空格")
-            };
-            menu.add(MF_STRING, START_OR_PAUSE, action)?;
-        }
-        if reminder.rest_finished() {
+        if reminder.waiting_for_focus() {
             menu.add(MF_STRING, START_OR_PAUSE, w!("开始专注\t空格"))?;
         } else {
+            if reminder.session == Session::Focus && reminder.phase != Phase::Due {
+                let action = if matches!(reminder.phase, Phase::Paused { .. }) {
+                    w!("继续专注\t空格")
+                } else {
+                    w!("暂停专注\t空格")
+                };
+                menu.add(MF_STRING, START_OR_PAUSE, action)?;
+            }
             let session = if reminder.session == Session::Rest {
                 w!("提前结束休息")
             } else {
@@ -771,13 +832,19 @@ impl App {
             WM_DESTROY => self.destroy(hwnd),
             _ if !self.ready.get() => return Ok(None),
             WM_TIMER if wparam == TIMER => self.refresh(hwnd, false)?,
-            WM_TIMECHANGE | DPI_REFRESH => self.refresh(hwnd, false)?,
+            WM_TIMECHANGE => {
+                self.clock.borrow_mut().reset();
+                self.refresh(hwnd, false)?;
+            }
+            DPI_REFRESH => self.refresh(hwnd, false)?,
             WM_POWERBROADCAST
                 if matches!(wparam as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) =>
             {
+                self.clock.borrow_mut().reset();
                 self.refresh(hwnd, false)?;
                 return Ok(Some(1));
             }
+            WM_ERASEBKGND if self.fullscreen.get().is_some() => return Ok(Some(1)),
             WM_DISPLAYCHANGE if self.fullscreen.get().is_some() => {
                 let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                 let mut info = MONITORINFO {
@@ -829,13 +896,17 @@ impl App {
                     }
                     let dpi = unsafe { GetDpiForWindow(hwnd) };
                     let face = self.face();
+                    let flips =
+                        self.clock
+                            .borrow_mut()
+                            .sample(face.local, face.seconds, Instant::now());
                     let mut full = self.full_clock.borrow_mut();
                     if let Some(full) = prepare_full(hwnd, &mut full, client, dpi, face.seconds)? {
                         full.draw(
                             dc,
                             client,
                             paint.rcPaint,
-                            face,
+                            flips,
                             self.reminder.get(),
                             awake_ms(),
                         )?;
@@ -1151,5 +1222,24 @@ mod tests {
         assert!(timer.rest_finished());
         assert!(!timer.update(60_000));
         assert_eq!(timer.remaining_ms(60_000), 0);
+    }
+
+    #[test]
+    fn startup_idle_waits_for_focus_to_start() {
+        let settings = Settings::default();
+        let mut timer = Reminder::idle(settings.focus, Session::Focus);
+        let later = 120_000;
+        assert!(!timer.update(later));
+        assert!(timer.waiting_for_focus());
+        assert_eq!(timer.remaining_ms(later), u64::from(settings.focus) * 1000);
+        assert_eq!(timer.progress(later).0, 0);
+        assert!(apply_timer_command(timer, false, RESTART, settings, later).is_none());
+        assert!(apply_timer_command(timer, false, SWITCH_SESSION, settings, later).is_none());
+
+        let focus = apply_timer_command(timer, false, START_OR_PAUSE, settings, later).unwrap();
+        assert_eq!(focus.session, Session::Focus);
+        assert!(matches!(focus.phase, Phase::Running { .. }));
+        assert_eq!(focus.remaining_ms(later), u64::from(settings.focus) * 1000);
+        assert_eq!(focus.progress(later).0, 0);
     }
 }
