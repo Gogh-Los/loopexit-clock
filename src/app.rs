@@ -25,10 +25,11 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
+use crate::alert::{self, AlertClass, AlertSpec, AlertWindow};
 use crate::flip::{self, Face, FlipTracker, FullClock};
 use crate::glass::{self, Control, Glass};
 use crate::reminder::{MAX_SECONDS, Phase, Reminder, Session};
-use crate::settings::{self, Settings};
+use crate::settings::{self, NotifyStyle, Settings};
 use crate::settings_panel::{self, Control as SettingControl, Panel, Slider};
 
 const CLASS: *const u16 = w!("LoopExit.Clock.Widget");
@@ -45,6 +46,31 @@ const QUIT: usize = 5;
 const SETTINGS: usize = 6;
 const FULLSCREEN: usize = 7;
 const SWITCH_SESSION: usize = 8;
+const MINIMIZE: usize = 9;
+const EXTEND: usize = 10;
+const HIDE_HOLD_DELAY: Duration = Duration::from_millis(160);
+const HIDE_HOLD_DURATION: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HideHold {
+    Pending { wait_ms: u32 },
+    Progress(f32),
+    Quit,
+}
+
+fn hide_hold_state(elapsed: Duration) -> HideHold {
+    if elapsed >= HIDE_HOLD_DURATION {
+        HideHold::Quit
+    } else if elapsed < HIDE_HOLD_DELAY {
+        HideHold::Pending {
+            wait_ms: (HIDE_HOLD_DELAY - elapsed).as_millis().max(1) as u32,
+        }
+    } else {
+        let progress = (elapsed - HIDE_HOLD_DELAY).as_secs_f32()
+            / (HIDE_HOLD_DURATION - HIDE_HOLD_DELAY).as_secs_f32();
+        HideHold::Progress(progress.clamp(0.0, 1.0))
+    }
+}
 
 pub fn run() -> io::Result<()> {
     let mut settings = Settings::load();
@@ -84,15 +110,21 @@ pub fn run() -> io::Result<()> {
         full_clock: RefCell::new(None),
         glass: RefCell::new(None),
         clock: RefCell::new(FlipTracker::new()),
+        alert: RefCell::new(None),
+        instance,
         icon,
+        arrow: cursor,
         hand,
         taskbar_created,
         tray_added: Cell::new(false),
         pinned: Cell::new(true),
+        minimized: Cell::new(false),
+        hide_hold: Cell::new(None),
         ready: Cell::new(false),
         error: Cell::new(None),
     };
     let class = WindowClass::register(instance, icon, cursor)?;
+    let _alert_class = AlertClass::register(instance, icon, cursor)?;
     // The window is destroyed before app leaves scope, so the stored shared pointer stays valid.
     let window = Window::create(&app, class.0)?;
     let hwnd = window.0;
@@ -163,7 +195,7 @@ fn awake_ms() -> u64 {
 }
 
 fn visible(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd) != 0 }
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
 }
 
 fn apply_timer_command(
@@ -176,6 +208,9 @@ fn apply_timer_command(
     match command {
         RESTART if !timer.waiting_for_focus() => {
             timer = Reminder::new(settings.focus, Session::Focus, now);
+        }
+        EXTEND if timer.focus_due() => {
+            timer = timer.extend_focus(settings.extend, now);
         }
         SWITCH_SESSION if timer.session == Session::Focus && timer.phase != Phase::Idle => {
             timer = Reminder::new(settings.rest, Session::Rest, now);
@@ -206,11 +241,16 @@ struct App {
     full_clock: RefCell<Option<FullClock>>,
     glass: RefCell<Option<Glass>>,
     clock: RefCell<FlipTracker>,
+    alert: RefCell<Option<AlertWindow>>,
+    instance: HINSTANCE,
     icon: HICON,
+    arrow: HCURSOR,
     hand: HCURSOR,
     taskbar_created: u32,
     tray_added: Cell<bool>,
     pinned: Cell<bool>,
+    minimized: Cell<bool>,
+    hide_hold: Cell<Option<Instant>>,
     ready: Cell<bool>,
     error: Cell<Option<io::Error>>,
 }
@@ -220,11 +260,53 @@ impl App {
         if !self.ready.get() || !visible(hwnd) || self.panel_return.get().is_some() {
             return false;
         }
+        if let Some(started) = self.hide_hold.get()
+            && matches!(
+                hide_hold_state(Instant::now().saturating_duration_since(started)),
+                HideHold::Progress(_) | HideHold::Quit
+            )
+        {
+            return true;
+        }
         let face = self.face();
         self.clock.borrow().needs_vsync(face.local, face.seconds)
     }
 
+    fn cancel_hide_hold(&self, hwnd: HWND, release_capture: bool) -> io::Result<()> {
+        if self.hide_hold.take().is_some() {
+            if release_capture {
+                unsafe { ReleaseCapture() };
+            }
+            self.refresh(hwnd, false)?;
+        }
+        Ok(())
+    }
+
+    fn restore_if_minimized(&self, hwnd: HWND) {
+        if unsafe { IsIconic(hwnd) != 0 } {
+            self.minimized.set(false);
+            unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        }
+    }
+
     fn refresh(&self, hwnd: HWND, draw: bool) -> io::Result<()> {
+        let (hide_progress, hold_delay) = match self.hide_hold.get() {
+            Some(started) => {
+                match hide_hold_state(Instant::now().saturating_duration_since(started)) {
+                    HideHold::Quit => {
+                        self.hide_hold.set(None);
+                        unsafe {
+                            ReleaseCapture();
+                            DestroyWindow(hwnd);
+                        }
+                        return Ok(());
+                    }
+                    HideHold::Pending { wait_ms } => (None, Some(wait_ms)),
+                    HideHold::Progress(progress) => (Some(progress), Some(32)),
+                }
+            }
+            None => (None, None),
+        };
         let now = awake_ms();
         let reminder = self.update_reminder(hwnd, now);
         let draw = draw || visible(hwnd);
@@ -266,7 +348,17 @@ impl App {
                     *surface = Some(Glass::new(dpi)?);
                 }
                 if let Some(glass) = surface.as_mut() {
-                    glass.draw(hwnd, face, flips, reminder, now, self.pinned.get(), draw)?;
+                    glass.draw(
+                        hwnd,
+                        face,
+                        flips,
+                        reminder,
+                        now,
+                        self.pinned.get(),
+                        self.settings.get().extend / 60,
+                        hide_progress,
+                        draw,
+                    )?;
                 }
             }
         }
@@ -275,7 +367,11 @@ impl App {
             Phase::Running { deadline_ms } => Some(deadline_ms.saturating_sub(awake_ms()) as u32),
             _ => None,
         };
-        let delay = clock_delay.into_iter().chain(deadline_delay).min();
+        let delay = clock_delay
+            .into_iter()
+            .chain(deadline_delay)
+            .chain(hold_delay)
+            .min();
         unsafe {
             if let Some(delay) = delay {
                 if SetTimer(hwnd, TIMER, delay, None) == 0 {
@@ -301,9 +397,7 @@ impl App {
         let mut timer = self.reminder.get();
         if timer.update(now) {
             self.reminder.set(timer);
-            if !self.notify(hwnd, Some(timer.session)) && !visible(hwnd) {
-                unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-            }
+            self.notify(hwnd, timer);
         }
         timer
     }
@@ -312,6 +406,8 @@ impl App {
         if self.panel_return.get().is_some() {
             return Ok(());
         }
+        self.cancel_hide_hold(hwnd, true)?;
+        self.restore_if_minimized(hwnd);
         let previous = self.fullscreen.get();
         let mut window = RECT::default();
         glass::ok(unsafe { GetWindowRect(hwnd, &mut window) })?;
@@ -370,6 +466,8 @@ impl App {
         if self.panel_return.get().is_some() {
             return Ok(());
         }
+        self.cancel_hide_hold(hwnd, true)?;
+        self.restore_if_minimized(hwnd);
         if self.fullscreen.get().is_some() {
             self.fullscreen(hwnd)?;
         }
@@ -464,11 +562,13 @@ impl App {
                 let timer = self.update_reminder(hwnd, now);
                 let (before, after) = if timer.session == Session::Rest {
                     (previous.rest, updated.rest)
+                } else if timer.overclock {
+                    (previous.extend, updated.extend)
                 } else {
                     (previous.focus, updated.focus)
                 };
                 if before != after && timer.phase != Phase::Due {
-                    let replacement = if timer.phase == Phase::Idle {
+                    let mut replacement = if timer.phase == Phase::Idle {
                         Reminder::idle(after, timer.session)
                     } else {
                         let mut replacement = Reminder::new(after, timer.session, now);
@@ -477,6 +577,13 @@ impl App {
                         }
                         replacement
                     };
+                    if timer.session == Session::Focus && timer.overclock {
+                        replacement.overclock = true;
+                        replacement.sat_seconds = timer
+                            .sat_seconds
+                            .saturating_sub(before)
+                            .saturating_add(after);
+                    }
                     self.reminder.set(replacement);
                 }
             }
@@ -511,6 +618,10 @@ impl App {
             panel.select(control);
             match control {
                 SettingControl::Seconds => panel.draft.seconds = !panel.draft.seconds,
+                SettingControl::NotifyPopup => panel.draft.notify_style = NotifyStyle::Popup,
+                SettingControl::NotifyFullscreen => {
+                    panel.draft.notify_style = NotifyStyle::Fullscreen;
+                }
                 SettingControl::Sound => panel.draft.sound = !panel.draft.sound,
                 SettingControl::Startup => panel.startup = !panel.startup,
                 SettingControl::Preview => {
@@ -570,6 +681,7 @@ impl App {
                     let slider = match panel.control_at(point) {
                         Some(SettingControl::Focus) => Some(Slider::Focus),
                         Some(SettingControl::Rest) => Some(Slider::Rest),
+                        Some(SettingControl::Extend) => Some(Slider::Extend),
                         _ => None,
                     };
                     if let Some(slider) = slider {
@@ -642,32 +754,49 @@ impl App {
         added
     }
 
-    fn notify(&self, hwnd: HWND, session: Option<Session>) -> bool {
-        if session.is_some() && self.settings.get().sound {
+    fn dismiss_alert(&self) {
+        self.alert.borrow_mut().take();
+    }
+
+    fn notify(&self, hwnd: HWND, reminder: Reminder) {
+        let settings = self.settings.get();
+        if settings.sound {
             unsafe { MessageBeep(MB_ICONINFORMATION) };
         }
-        if !self.tray_added.get() {
-            return false;
+        let monitor = if visible(hwnd) {
+            unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+        } else {
+            let mut pt = POINT::default();
+            unsafe { GetCursorPos(&mut pt) };
+            unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
+        };
+        let spec = AlertSpec {
+            style: settings.notify_style,
+            session: reminder.session,
+            sat_minutes: reminder.sat_minutes(),
+            rest_minutes: (reminder.seconds / 60).max(1),
+            extend_minutes: settings.extend / 60,
+        };
+        self.dismiss_alert();
+        match AlertWindow::show(self.instance, hwnd, monitor, spec, self.arrow, self.hand) {
+            Ok(window) => {
+                *self.alert.borrow_mut() = Some(window);
+            }
+            Err(_) if !visible(hwnd) => {
+                if unsafe { IsIconic(hwnd) != 0 } {
+                    self.restore_if_minimized(hwnd);
+                } else {
+                    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                }
+            }
+            Err(_) => {}
         }
-        let mut data = self.tray_data(hwnd);
-        data.uFlags = NIF_INFO;
-        if let Some(session) = session {
-            let (title, body) = match session {
-                Session::Focus => (
-                    "起来活动一下",
-                    "专注时间到了。起身后，点击「我已起身」开始休息。",
-                ),
-                Session::Rest => ("休息结束", "点击「开始专注」开始下一轮倒计时。"),
-            };
-            copy_string(&mut data.szInfoTitle, title);
-            copy_string(&mut data.szInfo, body);
-            data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-        }
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
     }
 
     fn destroy(&self, hwnd: HWND) {
         self.ready.set(false);
+        self.hide_hold.set(None);
+        self.dismiss_alert();
         unsafe {
             KillTimer(hwnd, TIMER);
             if self.tray_added.replace(false) {
@@ -679,9 +808,14 @@ impl App {
 
     fn show(&self, hwnd: HWND) -> io::Result<()> {
         self.clock.borrow_mut().reset();
-        self.refresh(hwnd, true)?;
+        if unsafe { IsIconic(hwnd) != 0 } {
+            self.restore_if_minimized(hwnd);
+            self.refresh(hwnd, true)?;
+        } else {
+            self.refresh(hwnd, true)?;
+            unsafe { ShowWindow(hwnd, SW_SHOW) };
+        }
         unsafe {
-            ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
         }
@@ -693,7 +827,13 @@ impl App {
             0 => return self.refresh(hwnd, false),
             SETTINGS => return self.edit_settings(hwnd),
             FULLSCREEN => return self.fullscreen(hwnd),
+            MINIMIZE => {
+                self.cancel_hide_hold(hwnd, true)?;
+                unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                return Ok(());
+            }
             QUIT => {
+                self.dismiss_alert();
                 unsafe { DestroyWindow(hwnd) };
                 return Ok(());
             }
@@ -737,7 +877,7 @@ impl App {
                 }
                 self.pinned.set(pinned);
             }
-            START_OR_PAUSE | RESTART | SWITCH_SESSION => {
+            START_OR_PAUSE | RESTART | SWITCH_SESSION | EXTEND => {
                 let now = awake_ms();
                 let was_due = self.reminder.get().phase == Phase::Due;
                 let timer = self.update_reminder(hwnd, now);
@@ -745,9 +885,7 @@ impl App {
                     apply_timer_command(timer, was_due, command, self.settings.get(), now)
                 {
                     self.reminder.set(timer);
-                    if command != START_OR_PAUSE || was_due {
-                        self.notify(hwnd, None);
-                    }
+                    self.dismiss_alert();
                 }
             }
             _ => {}
@@ -768,6 +906,14 @@ impl App {
                     w!("暂停专注\t空格")
                 };
                 menu.add(MF_STRING, START_OR_PAUSE, action)?;
+            }
+            if reminder.focus_due() {
+                let extend_label: Vec<u16> =
+                    format!("再专注 {} 分钟", self.settings.get().extend / 60)
+                        .encode_utf16()
+                        .chain([0])
+                        .collect();
+                menu.add(MF_STRING, EXTEND, extend_label.as_ptr())?;
             }
             let session = if reminder.session == Session::Rest {
                 w!("提前结束休息")
@@ -831,6 +977,17 @@ impl App {
         match message {
             WM_DESTROY => self.destroy(hwnd),
             _ if !self.ready.get() => return Ok(None),
+            WM_SIZE if wparam as u32 == SIZE_MINIMIZED => {
+                self.minimized.set(true);
+                self.cancel_hide_hold(hwnd, true)?;
+                self.refresh(hwnd, false)?;
+            }
+            WM_SIZE if matches!(wparam as u32, SIZE_RESTORED | SIZE_MAXIMIZED) => {
+                if self.minimized.replace(false) {
+                    self.clock.borrow_mut().reset();
+                    self.refresh(hwnd, true)?;
+                }
+            }
             WM_TIMER if wparam == TIMER => self.refresh(hwnd, false)?,
             WM_TIMECHANGE => {
                 self.clock.borrow_mut().reset();
@@ -947,14 +1104,61 @@ impl App {
                 unsafe { SetCursor(self.hand) };
                 return Ok(Some(1));
             }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if self.fullscreen.get().is_none() => {
+                let point = point_from(lparam);
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                if matches!(
+                    glass::control_at(point.x, point.y, dpi, self.reminder.get()),
+                    Some(Control::Hide)
+                ) {
+                    self.hide_hold.set(Some(Instant::now()));
+                    unsafe { SetCapture(hwnd) };
+                    self.refresh(hwnd, false)?;
+                }
+            }
+            WM_MOUSEMOVE if self.hide_hold.get().is_some() => {
+                let point = point_from(lparam);
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                if !matches!(
+                    glass::control_at(point.x, point.y, dpi, self.reminder.get()),
+                    Some(Control::Hide)
+                ) {
+                    self.cancel_hide_hold(hwnd, true)?;
+                }
+            }
+            WM_CAPTURECHANGED => {
+                self.cancel_hide_hold(hwnd, false)?;
+            }
+            WM_CANCELMODE if self.hide_hold.get().is_some() => {
+                self.cancel_hide_hold(hwnd, true)?;
+            }
+            WM_RBUTTONDOWN | WM_KILLFOCUS if self.hide_hold.get().is_some() => {
+                self.cancel_hide_hold(hwnd, true)?;
+                return Ok(None);
+            }
             WM_LBUTTONUP if self.fullscreen.get().is_none() => {
                 let point = point_from(lparam);
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
-                match glass::control_at(point.x, point.y, dpi, self.reminder.get()) {
+                let control = glass::control_at(point.x, point.y, dpi, self.reminder.get());
+                if let Some(started) = self.hide_hold.take() {
+                    unsafe { ReleaseCapture() };
+                    let over_hide = matches!(control, Some(Control::Hide));
+                    match (
+                        over_hide,
+                        hide_hold_state(Instant::now().saturating_duration_since(started)),
+                    ) {
+                        (true, HideHold::Quit) => self.command(hwnd, QUIT)?,
+                        (true, HideHold::Pending { .. }) => self.command(hwnd, MINIMIZE)?,
+                        _ => self.refresh(hwnd, false)?,
+                    }
+                    return Ok(Some(0));
+                }
+                match control {
                     Some(Control::Toggle) => self.command(hwnd, START_OR_PAUSE)?,
+                    Some(Control::Extend) => self.command(hwnd, EXTEND)?,
                     Some(Control::Session) => self.command(hwnd, SWITCH_SESSION)?,
                     Some(Control::Pin) => self.command(hwnd, PIN)?,
-                    Some(Control::Hide) => self.command(hwnd, VISIBILITY)?,
+                    Some(Control::Hide) => {}
                     Some(Control::Settings) => self.command(hwnd, SETTINGS)?,
                     Some(Control::Fullscreen) => self.command(hwnd, FULLSCREEN)?,
                     None => {}
@@ -982,6 +1186,17 @@ impl App {
                 WM_CONTEXTMENU => self.show_menu(hwnd, point_from(wparam as LPARAM))?,
                 _ => {}
             },
+            msg if msg == alert::ACTION_MESSAGE => {
+                self.dismiss_alert();
+                match wparam {
+                    alert::ACTION_EXTEND => self.command(hwnd, EXTEND)?,
+                    alert::ACTION_REST => self.command(hwnd, SWITCH_SESSION)?,
+                    alert::ACTION_START_FOCUS => self.command(hwnd, START_OR_PAUSE)?,
+                    alert::ACTION_OPEN_MAIN => self.show(hwnd)?,
+                    alert::ACTION_DISMISS => {}
+                    _ => {}
+                }
+            }
             _ if message == self.taskbar_created => {
                 if !self.add_tray(hwnd) && !visible(hwnd) {
                     self.show(hwnd)?;
@@ -1133,7 +1348,7 @@ impl Window {
                 WS_EX_LAYERED | WS_EX_APPWINDOW | WS_EX_TOPMOST,
                 CLASS,
                 TITLE,
-                WS_POPUP,
+                WS_POPUP | WS_MINIMIZEBOX,
                 (work.right - width - margin).max(work.left),
                 work.top + margin,
                 width,
@@ -1241,5 +1456,40 @@ mod tests {
         assert!(matches!(focus.phase, Phase::Running { .. }));
         assert_eq!(focus.remaining_ms(later), u64::from(settings.focus) * 1000);
         assert_eq!(focus.progress(later).0, 0);
+    }
+
+    #[test]
+    fn hide_hold_state_transitions_from_pending_to_progress_to_quit() {
+        assert_eq!(
+            hide_hold_state(Duration::ZERO),
+            HideHold::Pending { wait_ms: 160 }
+        );
+        assert_eq!(
+            hide_hold_state(Duration::from_millis(100)),
+            HideHold::Pending { wait_ms: 60 }
+        );
+        assert_eq!(hide_hold_state(HIDE_HOLD_DELAY), HideHold::Progress(0.0));
+        match hide_hold_state(Duration::from_millis(580)) {
+            HideHold::Progress(p) => assert!((p - 0.5).abs() < 1e-4, "p={p}"),
+            other => panic!("expected Progress, got {other:?}"),
+        }
+        assert_eq!(hide_hold_state(HIDE_HOLD_DURATION), HideHold::Quit);
+        assert_eq!(hide_hold_state(Duration::from_millis(1500)), HideHold::Quit);
+    }
+
+    #[test]
+    fn extend_command_only_runs_when_focus_is_due() {
+        let settings = Settings::default();
+        let mut focus = Reminder::new(45 * 60, Session::Focus, 0);
+        assert!(apply_timer_command(focus, false, EXTEND, settings, 10_000).is_none());
+
+        assert!(focus.update(45 * 60 * 1000));
+        let extended = apply_timer_command(focus, true, EXTEND, settings, 45 * 60 * 1000).unwrap();
+        assert!(extended.overclock);
+        assert_eq!(extended.seconds, settings.extend);
+        assert_eq!(extended.sat_seconds, 50 * 60);
+
+        let rest = Reminder::new(settings.rest, Session::Rest, 0);
+        assert!(apply_timer_command(rest, false, EXTEND, settings, 10_000).is_none());
     }
 }

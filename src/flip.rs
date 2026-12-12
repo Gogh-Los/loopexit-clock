@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Gdi::*;
 
-use crate::glass::{Dib, Font, Selected, ok, scale};
+use crate::glass::{Dib, Font, Selected, draw_supersampled_text, ok, scale};
 use crate::reminder::{Phase, Reminder, Session};
 
 const WHITE: u32 = 0xf1f8ff;
@@ -932,8 +932,10 @@ impl Status {
             (Session::Rest, Phase::Due) => ("休息已结束 · 等待开始专注", MINT),
             (Session::Rest, _) => ("起身休息中 · 剩余休息时间", MINT),
             (_, Phase::Idle) => ("久坐专注 · 等待开始", MINT),
+            (_, Phase::Paused { .. }) if reminder.overclock => ("专注：正在超频！ · 已暂停", MUTED),
             (_, Phase::Paused { .. }) => ("久坐专注 · 已暂停", MUTED),
             (_, Phase::Due) => ("专注已结束 · 起来活动一下", WARM),
+            (_, Phase::Running { .. }) if reminder.overclock => ("专注：正在超频！", MINT),
             _ => ("久坐专注中 · 距离休息", MINT),
         };
         Self {
@@ -1010,7 +1012,7 @@ impl FullClock {
             height: client.bottom,
             dpi,
             digits,
-            label: Font::new(dpi, 14, FW_NORMAL)?,
+            label: Font::for_layer(dpi, 14, FW_NORMAL)?,
             deck,
             card_buffer,
             status_buffer,
@@ -1114,7 +1116,7 @@ impl FullClock {
         Ok(())
     }
 
-    fn draw_status(&self, dc: HDC, area: RECT, reminder: Reminder, now: u64) -> io::Result<()> {
+    fn draw_status(&mut self, dc: HDC, area: RECT, reminder: Reminder, now: u64) -> io::Result<()> {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
         let buf_dc = self.status_buffer.dc;
@@ -1126,11 +1128,15 @@ impl FullClock {
         };
         let status = Status::new(reminder, now);
         fill(buf_dc, local, BACKGROUND)?;
+        ok(unsafe { GdiFlush() })?;
         let track = scale(3, self.dpi);
+        let text_w = scale(520, self.dpi).min(width);
+        let text_left = (width - text_w) / 2;
         let rect = RECT {
+            left: text_left,
             top: 0,
+            right: text_left + text_w,
             bottom: height - track,
-            ..local
         };
         let label = format!(
             "{}   {:02}:{:02}",
@@ -1145,7 +1151,16 @@ impl FullClock {
             (_, Phase::Paused { .. }) => 0x8e8e8e,
             _ => BLUE,
         };
-        draw_text(buf_dc, &self.label, rect, &text, 0xa7a7a7)?;
+        draw_supersampled_text(
+            self.status_buffer.pixels(),
+            width,
+            height,
+            rect,
+            &text,
+            0xa7a7a7,
+            DT_CENTER | DT_VCENTER,
+            &self.label,
+        )?;
         let bar = RECT {
             top: height - track,
             ..local
@@ -1202,23 +1217,6 @@ impl CardImage {
             digits.draw_into(&mut image.pixels, width, height, number, theme.digit);
             image.value = Some(number);
         }
-    }
-}
-
-fn draw_text(dc: HDC, font: &Font, mut rect: RECT, text: &[u16], tint: u32) -> io::Result<()> {
-    let _clip = Clip::new(dc, rect)?;
-    let flags: DRAW_TEXT_FORMAT = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-    unsafe {
-        SelectObject(dc, font.0);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, colorref(tint));
-        ok(DrawTextW(
-            dc,
-            text.as_ptr(),
-            text.len() as i32,
-            &mut rect,
-            flags,
-        ))
     }
 }
 
@@ -1453,5 +1451,15 @@ mod tests {
             distinct_mid >= 10,
             "expected smooth grayscale AA levels, got {distinct_mid}"
         );
+    }
+
+    #[test]
+    fn overclock_status_uses_overclock_label() {
+        let mut focus = Reminder::new(60, Session::Focus, 0);
+        assert!(focus.update(60_000));
+        let extended = focus.extend_focus(300, 60_000);
+        let status = Status::new(extended, 60_000);
+        assert_eq!(status.label, "专注：正在超频！");
+        assert_eq!(status.tint, MINT);
     }
 }

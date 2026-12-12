@@ -1,5 +1,6 @@
 pub const DEFAULT_FOCUS: u32 = 45 * 60;
 pub const DEFAULT_REST: u32 = 5 * 60;
+pub const DEFAULT_EXTEND: u32 = 5 * 60;
 pub const MAX_SECONDS: u32 = 180 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub struct Reminder {
     pub seconds: u32,
     pub session: Session,
     pub phase: Phase,
+    pub overclock: bool,
+    pub sat_seconds: u32,
 }
 
 impl Reminder {
@@ -29,6 +32,12 @@ impl Reminder {
             seconds,
             session,
             phase: Phase::Due,
+            overclock: false,
+            sat_seconds: if session == Session::Focus {
+                seconds
+            } else {
+                0
+            },
         };
         reminder.restart(now_ms);
         reminder
@@ -39,11 +48,37 @@ impl Reminder {
             seconds,
             session,
             phase: Phase::Idle,
+            overclock: false,
+            sat_seconds: if session == Session::Focus {
+                seconds
+            } else {
+                0
+            },
         }
     }
 
     pub fn duration_ms(self) -> u64 {
         u64::from(self.seconds) * 1000
+    }
+
+    pub fn focus_due(self) -> bool {
+        self.session == Session::Focus && self.phase == Phase::Due
+    }
+
+    pub fn extend_focus(self, extra_seconds: u32, now_ms: u64) -> Self {
+        Self {
+            seconds: extra_seconds,
+            session: Session::Focus,
+            phase: Phase::Running {
+                deadline_ms: now_ms + u64::from(extra_seconds) * 1000,
+            },
+            overclock: true,
+            sat_seconds: self.sat_seconds.saturating_add(extra_seconds),
+        }
+    }
+
+    pub fn sat_minutes(self) -> u32 {
+        (self.sat_seconds / 60).max(1)
     }
 
     pub fn rest_finished(self) -> bool {
@@ -163,5 +198,32 @@ mod tests {
         assert!(!reminder.waiting_for_focus());
         assert!(!reminder.update(159_999));
         assert!(reminder.update(160_000));
+    }
+
+    #[test]
+    fn extend_focus_sets_overclock_and_accumulates_sat_seconds() {
+        let mut reminder = Reminder::new(45 * 60, Session::Focus, 0);
+        assert!(!reminder.focus_due());
+        assert!(reminder.update(45 * 60 * 1000));
+        assert!(reminder.focus_due());
+        assert_eq!(reminder.sat_minutes(), 45);
+
+        let mut extended = reminder.extend_focus(5 * 60, 45 * 60 * 1000);
+        assert!(extended.overclock);
+        assert_eq!(extended.session, Session::Focus);
+        assert_eq!(extended.seconds, 5 * 60);
+        assert_eq!(extended.sat_seconds, 50 * 60);
+        assert_eq!(extended.sat_minutes(), 50);
+        assert!(extended.update(50 * 60 * 1000));
+        assert!(extended.focus_due());
+
+        let extended_again = extended.extend_focus(10 * 60, 50 * 60 * 1000);
+        assert!(extended_again.overclock);
+        assert_eq!(extended_again.sat_seconds, 60 * 60);
+        assert_eq!(extended_again.sat_minutes(), 60);
+
+        let rest = Reminder::new(5 * 60, Session::Rest, 50 * 60 * 1000);
+        assert!(!rest.overclock);
+        assert_eq!(rest.sat_seconds, 0);
     }
 }

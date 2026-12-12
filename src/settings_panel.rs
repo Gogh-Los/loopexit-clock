@@ -10,9 +10,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use crate::glass::{Box2, Font, Layer, MINT, MUTED, Text, WHITE, scale};
 use crate::reminder::MAX_SECONDS;
-use crate::settings::Settings;
+use crate::settings::{NotifyStyle, Settings};
 
-pub const HEIGHT: i32 = 492;
+pub const HEIGHT: i32 = 604;
 const OFF: u32 = 0x3c5068;
 const BUTTON: u32 = 0x30435c;
 const INK: u32 = 0x13302e;
@@ -26,6 +26,9 @@ pub enum Control {
     Seconds,
     Focus,
     Rest,
+    Extend,
+    NotifyPopup,
+    NotifyFullscreen,
     Sound,
     Preview,
     Startup,
@@ -40,29 +43,36 @@ pub enum Control {
 pub enum Slider {
     Focus,
     Rest,
+    Extend,
 }
 
 impl Slider {
     fn y(self) -> i32 {
         match self {
-            Self::Focus => 159,
-            Self::Rest => 242,
+            Self::Focus => 144,
+            Self::Rest => 220,
+            Self::Extend => 296,
         }
     }
 }
 
 const CLOSE: Box2 = Box2::new(359, 25, 31, 31);
-const SAVE: Box2 = Box2::new(284, 424, 105, 34);
-const CANCEL: Box2 = Box2::new(191, 424, 83, 34);
-const PREVIEW: Box2 = Box2::new(98, 324, 55, 25);
-const SECONDS: Box2 = Box2::new(342, 83, 45, 25);
-const SOUND: Box2 = Box2::new(342, 324, 45, 25);
-const STARTUP: Box2 = Box2::new(342, 373, 45, 25);
+const SAVE: Box2 = Box2::new(284, 542, 105, 34);
+const CANCEL: Box2 = Box2::new(191, 542, 83, 34);
+const NOTIFY_POPUP: Box2 = Box2::new(196, 372, 92, 28);
+const NOTIFY_FULLSCREEN: Box2 = Box2::new(294, 372, 93, 28);
+const PREVIEW: Box2 = Box2::new(98, 434, 55, 25);
+const SECONDS: Box2 = Box2::new(342, 82, 45, 25);
+const SOUND: Box2 = Box2::new(342, 434, 45, 25);
+const STARTUP: Box2 = Box2::new(342, 490, 45, 25);
 
-const ORDER: [Control; 8] = [
+const ORDER: [Control; 11] = [
     Control::Seconds,
     Control::Focus,
     Control::Rest,
+    Control::Extend,
+    Control::NotifyPopup,
+    Control::NotifyFullscreen,
     Control::Sound,
     Control::Preview,
     Control::Startup,
@@ -113,21 +123,23 @@ impl Panel {
             (CLOSE, Control::Close),
             (SAVE, Control::Save),
             (CANCEL, Control::Cancel),
+            (NOTIFY_POPUP, Control::NotifyPopup),
+            (NOTIFY_FULLSCREEN, Control::NotifyFullscreen),
             (PREVIEW, Control::Preview),
-            (Box2::new(33, 79, 354, 38), Control::Seconds),
-            (Box2::new(169, 319, 218, 37), Control::Sound),
-            (Box2::new(33, 368, 354, 35), Control::Startup),
+            (Box2::new(33, 78, 354, 38), Control::Seconds),
+            (Box2::new(169, 429, 218, 37), Control::Sound),
+            (Box2::new(33, 485, 354, 35), Control::Startup),
         ]
         .into_iter()
         .chain(
-            [Slider::Focus, Slider::Rest]
+            [Slider::Focus, Slider::Rest, Slider::Extend]
                 .into_iter()
                 .flat_map(|slider| {
-                    let y = slider.y() + 44;
-                    let control = if slider == Slider::Focus {
-                        Control::Focus
-                    } else {
-                        Control::Rest
+                    let y = slider.y() + 40;
+                    let control = match slider {
+                        Slider::Focus => Control::Focus,
+                        Slider::Rest => Control::Rest,
+                        Slider::Extend => Control::Extend,
                     };
                     [
                         (Box2::new(32, y - 9, 28, 28), Control::Less(slider)),
@@ -174,9 +186,23 @@ impl Panel {
     }
 
     pub fn key_adjust(&mut self, key: u16) -> bool {
+        if matches!(
+            self.selected(),
+            Some(Control::NotifyPopup | Control::NotifyFullscreen)
+        ) {
+            if matches!(key, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
+                self.draft.notify_style = match self.draft.notify_style {
+                    NotifyStyle::Popup => NotifyStyle::Fullscreen,
+                    NotifyStyle::Fullscreen => NotifyStyle::Popup,
+                };
+                return true;
+            }
+            return false;
+        }
         let slider = match self.selected() {
             Some(Control::Focus) => Slider::Focus,
             Some(Control::Rest) => Slider::Rest,
+            Some(Control::Extend) => Slider::Extend,
             _ => return false,
         };
         match key {
@@ -193,17 +219,23 @@ impl Panel {
         match slider {
             Slider::Focus => &mut self.draft.focus,
             Slider::Rest => &mut self.draft.rest,
+            Slider::Extend => &mut self.draft.extend,
         }
     }
 
     pub fn draw(&mut self, hwnd: HWND) -> io::Result<()> {
         self.layer.reset();
         self.layer.paint_box(Box2::new(32, 67, 358, 1), OFF);
-        self.layer.paint_box(Box2::new(32, 411, 358, 1), OFF);
+        self.layer.paint_box(Box2::new(32, 528, 358, 1), OFF);
         self.layer.paint_box(CLOSE, BUTTON);
         self.layer.paint_box(CANCEL, BUTTON);
         self.layer.paint_box(SAVE, MINT);
         self.layer.paint_box(PREVIEW, BUTTON);
+        let popup_active = self.draft.notify_style == NotifyStyle::Popup;
+        self.layer
+            .paint_box(NOTIFY_POPUP, if popup_active { MINT } else { BUTTON });
+        self.layer
+            .paint_box(NOTIFY_FULLSCREEN, if popup_active { BUTTON } else { MINT });
 
         let toggles = [
             (
@@ -227,9 +259,15 @@ impl Panel {
         let sliders = [
             (Control::Focus, Slider::Focus, "专注时间", self.draft.focus),
             (Control::Rest, Slider::Rest, "休息时间", self.draft.rest),
+            (
+                Control::Extend,
+                Slider::Extend,
+                "再专注时间",
+                self.draft.extend,
+            ),
         ];
         for (_, slider, _, seconds) in sliders {
-            let y = slider.y() + 44;
+            let y = slider.y() + 40;
             let minutes = seconds / SECONDS_PER_MINUTE;
             let fill = (SLIDER_WIDTH as u32 * (minutes - 1) / (MAX_MINUTES - 1)) as i32;
             self.layer
@@ -249,14 +287,31 @@ impl Panel {
         self.layer.text(
             &self.small,
             32,
-            110,
+            109,
             &Text::from("关闭后只显示小时和分钟"),
+            MUTED,
+        )?;
+        let notify_tint = if matches!(
+            self.selected(),
+            Some(Control::NotifyPopup | Control::NotifyFullscreen)
+        ) {
+            MINT
+        } else {
+            WHITE
+        };
+        self.layer
+            .text(&self.label, 32, 376, &Text::from("通知样式"), notify_tint)?;
+        self.layer.text(
+            &self.small,
+            32,
+            405,
+            &Text::from("专注到期时显示右下角弹窗或全屏遮罩"),
             MUTED,
         )?;
         self.layer.text(
             &self.small,
             32,
-            349,
+            461,
             &Text::from("专注到期或休息结束时播放"),
             MUTED,
         )?;
@@ -292,14 +347,14 @@ impl Panel {
                 &self.label,
             )?;
             self.layer.aligned_text(
-                Box2::new(32, y + 35, 28, 28),
+                Box2::new(32, y + 31, 28, 28),
                 &Text::from("−"),
                 WHITE,
                 DT_CENTER,
                 &self.label,
             )?;
             self.layer.aligned_text(
-                Box2::new(361, y + 35, 28, 28),
+                Box2::new(361, y + 31, 28, 28),
                 &Text::from("+"),
                 WHITE,
                 DT_CENTER,
@@ -311,8 +366,24 @@ impl Panel {
             (Control::Save, SAVE, "保存", INK),
             (Control::Cancel, CANCEL, "取消", WHITE),
             (Control::Preview, PREVIEW, "试听", WHITE),
+            (
+                Control::NotifyPopup,
+                NOTIFY_POPUP,
+                "右下角弹窗",
+                if popup_active { INK } else { WHITE },
+            ),
+            (
+                Control::NotifyFullscreen,
+                NOTIFY_FULLSCREEN,
+                "全屏提醒",
+                if popup_active { WHITE } else { INK },
+            ),
         ] {
-            let caption = if self.selected() == Some(control) && control != Control::Save {
+            let caption = if self.selected() == Some(control)
+                && control != Control::Save
+                && !((control == Control::NotifyPopup && popup_active)
+                    || (control == Control::NotifyFullscreen && !popup_active))
+            {
                 MINT
             } else {
                 tint
