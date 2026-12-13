@@ -1,14 +1,19 @@
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
+    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, SYSTEMTIME, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -21,6 +26,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_F10, VK_F11, VK_RETURN,
     VK_SHIFT, VK_SPACE, VK_TAB,
 };
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
@@ -31,6 +37,8 @@ use crate::glass::{self, Control, Glass};
 use crate::reminder::{MAX_SECONDS, Phase, Reminder, Session};
 use crate::settings::{self, NotifyStyle, Settings};
 use crate::settings_panel::{self, Control as SettingControl, Panel, Slider};
+use crate::stats::{self, Date, StatsStore};
+use crate::stats_panel::{self, Action as StatsAction, KeyOutcome, StatsPanel};
 
 const CLASS: *const u16 = w!("LoopExit.Clock.Widget");
 const TITLE: *const u16 = w!("LoopExit 桌面时钟");
@@ -48,6 +56,7 @@ const FULLSCREEN: usize = 7;
 const SWITCH_SESSION: usize = 8;
 const MINIMIZE: usize = 9;
 const EXTEND: usize = 10;
+const STATS: usize = 11;
 const HIDE_HOLD_DELAY: Duration = Duration::from_millis(160);
 const HIDE_HOLD_DURATION: Duration = Duration::from_secs(1);
 
@@ -111,6 +120,7 @@ pub fn run() -> io::Result<()> {
         glass: RefCell::new(None),
         clock: RefCell::new(FlipTracker::new()),
         alert: RefCell::new(None),
+        stats: RefCell::new(StatsStore::load()),
         instance,
         icon,
         arrow: cursor,
@@ -188,6 +198,47 @@ pub fn show_error(message: &str) {
     unsafe { MessageBoxW(null_mut(), message.as_ptr(), TITLE, MB_OK | MB_ICONERROR) };
 }
 
+fn reveal_in_explorer(path: &Path) -> Result<(), i32> {
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct PidlGuard(*mut ITEMIDLIST);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ILFree(self.0.cast()) };
+            }
+        }
+    }
+
+    let hr = unsafe {
+        CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    if hr < 0 && hr != RPC_E_CHANGED_MODE {
+        return Err(hr);
+    }
+    let _com = ComGuard(hr >= 0);
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+    if pidl.is_null() {
+        return Err(-1);
+    }
+    let _pidl = PidlGuard(pidl);
+
+    let open_hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, null(), 0) };
+    if open_hr < 0 { Err(open_hr) } else { Ok(()) }
+}
+
 fn awake_ms() -> u64 {
     let mut ticks = 0;
     unsafe { QueryUnbiasedInterruptTimePrecise(&mut ticks) };
@@ -232,16 +283,51 @@ fn apply_timer_command(
     Some(timer)
 }
 
+#[derive(Clone, Copy)]
+enum PanelAnchor {
+    Clamped(RECT),
+    Moved,
+}
+
+enum ActivePanel {
+    Settings(Panel),
+    Stats(StatsPanel),
+}
+
+impl ActivePanel {
+    fn logical_height(&self) -> i32 {
+        match self {
+            Self::Settings(_) => settings_panel::HEIGHT,
+            Self::Stats(_) => stats_panel::HEIGHT,
+        }
+    }
+
+    fn set_dpi(&mut self, dpi: u32) -> io::Result<()> {
+        match self {
+            Self::Settings(panel) => panel.set_dpi(dpi),
+            Self::Stats(panel) => panel.set_dpi(dpi),
+        }
+    }
+
+    fn clear_hover(&mut self) -> bool {
+        match self {
+            Self::Settings(panel) => panel.clear_hover(),
+            Self::Stats(panel) => panel.clear_hover(),
+        }
+    }
+}
+
 struct App {
     reminder: Cell<Reminder>,
     settings: Cell<Settings>,
     fullscreen: Cell<Option<RECT>>,
-    panel: RefCell<Option<Panel>>,
-    panel_return: Cell<Option<RECT>>,
+    panel: RefCell<Option<ActivePanel>>,
+    panel_return: Cell<Option<PanelAnchor>>,
     full_clock: RefCell<Option<FullClock>>,
     glass: RefCell<Option<Glass>>,
     clock: RefCell<FlipTracker>,
     alert: RefCell<Option<AlertWindow>>,
+    stats: RefCell<StatsStore>,
     instance: HINSTANCE,
     icon: HICON,
     arrow: HCURSOR,
@@ -348,6 +434,10 @@ impl App {
                     *surface = Some(Glass::new(dpi)?);
                 }
                 if let Some(glass) = surface.as_mut() {
+                    let today = self
+                        .stats
+                        .borrow()
+                        .today_summary(Date::from_systemtime(face.local));
                     glass.draw(
                         hwnd,
                         face,
@@ -356,6 +446,7 @@ impl App {
                         now,
                         self.pinned.get(),
                         self.settings.get().extend / 60,
+                        today,
                         hide_progress,
                         draw,
                     )?;
@@ -393,10 +484,37 @@ impl App {
         }
     }
 
+    fn today(&self) -> Date {
+        Date::from_systemtime(self.face().local)
+    }
+
     fn update_reminder(&self, hwnd: HWND, now: u64) -> Reminder {
         let mut timer = self.reminder.get();
         if timer.update(now) {
             self.reminder.set(timer);
+            let today = self.today();
+            let duration_min = timer.seconds / 60;
+            match timer.session {
+                Session::Focus if !timer.overclock => {
+                    self.stats.borrow_mut().record_focus_complete(
+                        today,
+                        duration_min,
+                        timer.sat_minutes(),
+                    );
+                }
+                Session::Focus => {
+                    self.stats.borrow_mut().record_overclock_complete(
+                        today,
+                        duration_min,
+                        timer.sat_minutes(),
+                    );
+                }
+                Session::Rest => {
+                    self.stats
+                        .borrow_mut()
+                        .record_rest_complete(today, duration_min);
+                }
+            }
             self.notify(hwnd, timer);
         }
         timer
@@ -463,6 +581,23 @@ impl App {
     }
 
     fn edit_settings(&self, hwnd: HWND) -> io::Result<()> {
+        self.open_panel(hwnd, |dpi| {
+            Ok(ActivePanel::Settings(Panel::new(
+                dpi,
+                self.settings.get(),
+                settings::autostart()?,
+            )?))
+        })
+    }
+
+    fn open_stats(&self, hwnd: HWND) -> io::Result<()> {
+        self.open_panel(hwnd, |dpi| Ok(ActivePanel::Stats(StatsPanel::new(dpi)?)))
+    }
+
+    fn open_panel<F>(&self, hwnd: HWND, build: F) -> io::Result<()>
+    where
+        F: FnOnce(u32) -> io::Result<ActivePanel>,
+    {
         if self.panel_return.get().is_some() {
             return Ok(());
         }
@@ -479,8 +614,16 @@ impl App {
 
         let mut rect = RECT::default();
         glass::ok(unsafe { GetWindowRect(hwnd, &mut rect) })?;
-        self.panel_return.set(Some(rect));
+        self.panel_return.set(Some(PanelAnchor::Clamped(rect)));
         let dpi = unsafe { GetDpiForWindow(hwnd) };
+        match build(dpi) {
+            Ok(panel) => *self.panel.borrow_mut() = Some(panel),
+            Err(error) => {
+                self.panel_return.set(None);
+                self.panel.borrow_mut().take();
+                return Err(error);
+            }
+        }
         if let Err(error) = self.draw_panel(hwnd, dpi) {
             self.panel_return.set(None);
             self.panel.borrow_mut().take();
@@ -490,9 +633,13 @@ impl App {
     }
 
     fn draw_panel(&self, hwnd: HWND, dpi: u32) -> io::Result<()> {
-        let Ok(mut panel) = self.panel.try_borrow_mut() else {
+        let Ok(mut guard) = self.panel.try_borrow_mut() else {
             return Ok(());
         };
+        let Some(active) = guard.as_mut() else {
+            return Ok(());
+        };
+        let panel_height = active.logical_height();
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -500,31 +647,24 @@ impl App {
         };
         glass::ok(unsafe { GetMonitorInfoW(monitor, &mut info) })?;
         let work = info.rcWork;
-        let max_dpi = ((work.bottom - work.top) * 96 / settings_panel::HEIGHT)
+        let max_dpi = ((work.bottom - work.top) * 96 / panel_height)
             .min((work.right - work.left) * 96 / glass::WIDTH)
             .max(1) as u32;
         let dpi = dpi.min(max_dpi);
-        let Some(original) = self.panel_return.get() else {
+        let Some(anchor) = self.panel_return.get() else {
             return Ok(());
         };
-        let width = glass::scale(glass::WIDTH, dpi);
-        let height = glass::scale(settings_panel::HEIGHT, dpi);
-        let x = original
-            .left
-            .clamp(work.left, (work.right - width).max(work.left));
-        let y = original
-            .top
-            .clamp(work.top, (work.bottom - height).max(work.top));
 
-        if panel.is_none() {
-            *panel = Some(Panel::new(
-                dpi,
-                self.settings.get(),
-                settings::autostart()?,
-            )?);
-        }
-        if let Some(panel) = panel.as_mut() {
-            panel.set_dpi(dpi)?;
+        active.set_dpi(dpi)?;
+        if let PanelAnchor::Clamped(original) = anchor {
+            let width = glass::scale(glass::WIDTH, dpi);
+            let height = glass::scale(panel_height, dpi);
+            let x = original
+                .left
+                .clamp(work.left, (work.right - width).max(work.left));
+            let y = original
+                .top
+                .clamp(work.top, (work.bottom - height).max(work.top));
             let mut current = RECT::default();
             glass::ok(unsafe { GetWindowRect(hwnd, &mut current) })?;
             if current.left != x || current.top != y {
@@ -540,7 +680,14 @@ impl App {
                     )
                 })?;
             }
-            panel.draw(hwnd)?;
+        }
+        match active {
+            ActivePanel::Settings(panel) => panel.draw(hwnd)?,
+            ActivePanel::Stats(panel) => {
+                let today = self.today();
+                let days = self.stats.borrow().last_7_days(today);
+                panel.draw(hwnd, today, &days)?;
+            }
         }
         Ok(())
     }
@@ -551,7 +698,10 @@ impl App {
                 .panel
                 .borrow()
                 .as_ref()
-                .map(|p| (p.draft, p.startup, p.initial_startup));
+                .and_then(|active| match active {
+                    ActivePanel::Settings(p) => Some((p.draft, p.startup, p.initial_startup)),
+                    ActivePanel::Stats(_) => None,
+                });
             if let Some((updated, startup, original_startup)) = change {
                 if let Err(error) = settings::save(updated, startup, original_startup) {
                     show_error(&error.to_string());
@@ -588,20 +738,22 @@ impl App {
                 }
             }
         }
-        if let Some(rect) = self.panel_return.take() {
+        if let Some(anchor) = self.panel_return.take() {
             self.panel.borrow_mut().take();
             unsafe { ReleaseCapture() };
-            glass::ok(unsafe {
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    rect.left,
-                    rect.top,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            })?;
+            if let PanelAnchor::Clamped(rect) = anchor {
+                glass::ok(unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        rect.left,
+                        rect.top,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                })?;
+            }
         }
         self.refresh(hwnd, true)
     }
@@ -614,7 +766,7 @@ impl App {
             }
             _ => {}
         }
-        if let Some(panel) = self.panel.borrow_mut().as_mut() {
+        if let Some(ActivePanel::Settings(panel)) = self.panel.borrow_mut().as_mut() {
             panel.select(control);
             match control {
                 SettingControl::Seconds => panel.draft.seconds = !panel.draft.seconds,
@@ -643,11 +795,50 @@ impl App {
         lparam: LPARAM,
     ) -> io::Result<Option<LRESULT>> {
         match message {
-            WM_NCHITTEST => return Ok(Some(HTCLIENT as LRESULT)),
-            WM_CONTEXTMENU => return Ok(Some(0)),
+            WM_NCMOUSEMOVE => {
+                let changed = self
+                    .panel
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(ActivePanel::clear_hover);
+                if changed {
+                    self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })?;
+                }
+                return Ok(Some(0));
+            }
+            WM_NCRBUTTONUP | WM_CONTEXTMENU => return Ok(Some(0)),
+            WM_ENTERSIZEMOVE => {
+                self.panel_return.set(Some(PanelAnchor::Moved));
+                let changed = self
+                    .panel
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(ActivePanel::clear_hover);
+                if changed {
+                    self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })?;
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let is_stats = matches!(self.panel.borrow().as_ref(), Some(ActivePanel::Stats(_)));
+        if is_stats {
+            return self.stats_panel_input(hwnd, message, wparam, lparam);
+        }
+        match message {
+            WM_NCHITTEST => {
+                let mut client = point_from(lparam);
+                unsafe { ScreenToClient(hwnd, &mut client) };
+                let hit = matches!(
+                    self.panel.borrow().as_ref(),
+                    Some(ActivePanel::Settings(panel))
+                        if panel.drag.is_some() || panel.control_at(client).is_some()
+                );
+                return Ok(Some(if hit { HTCLIENT } else { HTCAPTION } as LRESULT));
+            }
             WM_CAPTURECHANGED => {
-                if let Ok(mut panel) = self.panel.try_borrow_mut()
-                    && let Some(panel) = panel.as_mut()
+                if let Ok(mut guard) = self.panel.try_borrow_mut()
+                    && let Some(ActivePanel::Settings(panel)) = guard.as_mut()
                 {
                     panel.drag = None;
                 }
@@ -656,7 +847,14 @@ impl App {
             WM_KEYDOWN if wparam as u16 == VK_ESCAPE => self.finish_panel(hwnd, false)?,
             WM_KEYDOWN if wparam as u16 == VK_RETURN => self.finish_panel(hwnd, true)?,
             WM_KEYDOWN if wparam as u16 == VK_SPACE => {
-                let selected = self.panel.borrow().as_ref().and_then(Panel::selected);
+                let selected = self
+                    .panel
+                    .borrow()
+                    .as_ref()
+                    .and_then(|active| match active {
+                        ActivePanel::Settings(panel) => panel.selected(),
+                        ActivePanel::Stats(_) => None,
+                    });
                 if let Some(control) = selected {
                     self.panel_command(hwnd, control)?;
                 }
@@ -664,7 +862,7 @@ impl App {
             }
             WM_KEYDOWN => {
                 let mut guard = self.panel.borrow_mut();
-                let Some(panel) = guard.as_mut() else {
+                let Some(ActivePanel::Settings(panel)) = guard.as_mut() else {
                     return Ok(Some(0));
                 };
                 let key = wparam as u16;
@@ -677,7 +875,7 @@ impl App {
             WM_LBUTTONDOWN => {
                 let point = point_from(lparam);
                 let mut capture = false;
-                if let Some(panel) = self.panel.borrow_mut().as_mut() {
+                if let Some(ActivePanel::Settings(panel)) = self.panel.borrow_mut().as_mut() {
                     let slider = match panel.control_at(point) {
                         Some(SettingControl::Focus) => Some(Slider::Focus),
                         Some(SettingControl::Rest) => Some(Slider::Rest),
@@ -686,6 +884,7 @@ impl App {
                     };
                     if let Some(slider) = slider {
                         panel.drag = Some(slider);
+                        panel.set_hover(point);
                         panel.slide(slider, point.x);
                         capture = true;
                     }
@@ -698,8 +897,9 @@ impl App {
             WM_MOUSEMOVE | WM_LBUTTONUP => {
                 let point = point_from(lparam);
                 let mut dragging = false;
+                let mut hover_changed = false;
                 let mut control = None;
-                if let Some(panel) = self.panel.borrow_mut().as_mut() {
+                if let Some(ActivePanel::Settings(panel)) = self.panel.borrow_mut().as_mut() {
                     if let Some(slider) = panel.drag {
                         panel.slide(slider, point.x);
                         dragging = true;
@@ -708,13 +908,15 @@ impl App {
                         }
                     } else if message == WM_LBUTTONUP {
                         control = panel.control_at(point);
+                    } else {
+                        hover_changed = panel.set_hover(point);
                     }
                 }
                 if let Some(control) = control {
                     self.panel_command(hwnd, control)?;
                     return Ok(Some(0));
                 }
-                if !dragging {
+                if !dragging && !hover_changed {
                     return Ok(Some(0));
                 }
                 if message == WM_LBUTTONUP {
@@ -725,6 +927,122 @@ impl App {
         }
         self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })?;
         Ok(Some(0))
+    }
+
+    fn open_stats_file(&self) {
+        match self.stats.borrow().ensure_file() {
+            Ok(Some(path)) => {
+                if reveal_in_explorer(&path).is_err() {
+                    show_error("无法在资源管理器中定位统计数据文件。");
+                }
+            }
+            Ok(None) => show_error("当前未配置统计数据文件路径。"),
+            Err(error) => show_error(&error.to_string()),
+        }
+    }
+
+    fn apply_stats_action(&self, hwnd: HWND, action: StatsAction) -> io::Result<()> {
+        match action {
+            StatsAction::Close => self.finish_panel(hwnd, false),
+            StatsAction::ResetToday => {
+                let today = self.today();
+                self.stats.borrow_mut().reset_day(today);
+                self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })
+            }
+            StatsAction::OpenData => {
+                self.open_stats_file();
+                self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })
+            }
+            StatsAction::None => self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) }),
+        }
+    }
+
+    fn stats_panel_input(
+        &self,
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> io::Result<Option<LRESULT>> {
+        match message {
+            WM_NCHITTEST => {
+                let mut client = point_from(lparam);
+                unsafe { ScreenToClient(hwnd, &mut client) };
+                let hit = matches!(
+                    self.panel.borrow().as_ref(),
+                    Some(ActivePanel::Stats(panel))
+                        if panel.confirm_reset || panel.control_at(client).is_some()
+                );
+                Ok(Some(if hit { HTCLIENT } else { HTCAPTION } as LRESULT))
+            }
+            WM_SETCURSOR if lparam as u16 == HTCLIENT as u16 => {
+                let mut pt = POINT::default();
+                unsafe {
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                }
+                let hit = self
+                    .panel
+                    .borrow()
+                    .as_ref()
+                    .and_then(|active| match active {
+                        ActivePanel::Stats(panel) => panel.control_at(pt),
+                        ActivePanel::Settings(_) => None,
+                    })
+                    .is_some();
+                unsafe { SetCursor(if hit { self.hand } else { self.arrow }) };
+                Ok(Some(1))
+            }
+            WM_KEYDOWN => {
+                let outcome =
+                    if let Some(ActivePanel::Stats(panel)) = self.panel.borrow_mut().as_mut() {
+                        panel.handle_key(wparam as u16)
+                    } else {
+                        KeyOutcome::Ignored
+                    };
+                match outcome {
+                    KeyOutcome::Action(action) => self.apply_stats_action(hwnd, action)?,
+                    KeyOutcome::Redraw => {
+                        self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })?
+                    }
+                    KeyOutcome::Ignored => {}
+                }
+                Ok(Some(0))
+            }
+            WM_MOUSEMOVE => {
+                let point = point_from(lparam);
+                let changed =
+                    if let Some(ActivePanel::Stats(panel)) = self.panel.borrow_mut().as_mut() {
+                        panel.set_hover(point)
+                    } else {
+                        false
+                    };
+                if changed {
+                    self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })?;
+                }
+                Ok(Some(0))
+            }
+            WM_LBUTTONUP => {
+                let point = point_from(lparam);
+                let action =
+                    if let Some(ActivePanel::Stats(panel)) = self.panel.borrow_mut().as_mut() {
+                        match panel.control_at(point) {
+                            Some(control) => panel.handle_click(control),
+                            None if panel.confirm_reset && !panel.contains_confirm_card(point) => {
+                                panel.confirm_reset = false;
+                                panel.hovered_control = None;
+                                StatsAction::None
+                            }
+                            None => StatsAction::None,
+                        }
+                    } else {
+                        StatsAction::None
+                    };
+                self.apply_stats_action(hwnd, action)?;
+                Ok(Some(0))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn tray_data(&self, hwnd: HWND) -> NOTIFYICONDATAW {
@@ -825,6 +1143,7 @@ impl App {
     fn command(&self, hwnd: HWND, command: usize) -> io::Result<()> {
         match command {
             0 => return self.refresh(hwnd, false),
+            STATS => return self.open_stats(hwnd),
             SETTINGS => return self.edit_settings(hwnd),
             FULLSCREEN => return self.fullscreen(hwnd),
             MINIMIZE => {
@@ -881,10 +1200,39 @@ impl App {
                 let now = awake_ms();
                 let was_due = self.reminder.get().phase == Phase::Due;
                 let timer = self.update_reminder(hwnd, now);
-                if let Some(timer) =
+                if let Some(next) =
                     apply_timer_command(timer, was_due, command, self.settings.get(), now)
                 {
-                    self.reminder.set(timer);
+                    let today = self.today();
+                    if command == EXTEND {
+                        self.stats.borrow_mut().record_overclock_start(today);
+                    } else if command == SWITCH_SESSION {
+                        if timer.session == Session::Focus
+                            && timer.phase != Phase::Idle
+                            && timer.phase != Phase::Due
+                        {
+                            let elapsed_ms =
+                                timer.duration_ms().saturating_sub(timer.remaining_ms(now));
+                            let elapsed_min = stats::rounded_minutes(elapsed_ms);
+                            if elapsed_min > 0 {
+                                let prior_sat_min =
+                                    timer.sat_seconds.saturating_sub(timer.seconds) / 60;
+                                self.stats.borrow_mut().record_focus_early_end(
+                                    today,
+                                    elapsed_min,
+                                    timer.overclock,
+                                    prior_sat_min.saturating_add(elapsed_min),
+                                );
+                            }
+                        } else if timer.session == Session::Rest && !timer.rest_finished() {
+                            let elapsed_ms =
+                                timer.duration_ms().saturating_sub(timer.remaining_ms(now));
+                            self.stats
+                                .borrow_mut()
+                                .record_rest_complete(today, stats::rounded_minutes(elapsed_ms));
+                        }
+                    }
+                    self.reminder.set(next);
                     self.dismiss_alert();
                 }
             }
@@ -924,6 +1272,7 @@ impl App {
             menu.add(MF_STRING, RESTART, w!("重置专注\tR"))?;
         }
         menu.add(MF_SEPARATOR, 0, null())?;
+        menu.add(MF_STRING, STATS, w!("统计"))?;
         menu.add(MF_STRING, SETTINGS, w!("设置"))?;
         let full = if self.fullscreen.get().is_some() {
             w!("退出全屏\tEsc")
@@ -1024,7 +1373,8 @@ impl App {
                 self.refresh(hwnd, false)?;
             }
             WM_DPICHANGED
-                if self.fullscreen.get().is_some() || self.panel_return.get().is_some() =>
+                if self.fullscreen.get().is_some()
+                    || matches!(self.panel_return.get(), Some(PanelAnchor::Clamped(_))) =>
             {
                 unsafe { PostMessageW(hwnd, DPI_REFRESH, 0, 0) };
             }
@@ -1154,6 +1504,7 @@ impl App {
                     return Ok(Some(0));
                 }
                 match control {
+                    Some(Control::Stats) => self.command(hwnd, STATS)?,
                     Some(Control::Toggle) => self.command(hwnd, START_OR_PAUSE)?,
                     Some(Control::Extend) => self.command(hwnd, EXTEND)?,
                     Some(Control::Session) => self.command(hwnd, SWITCH_SESSION)?,

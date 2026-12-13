@@ -12,12 +12,14 @@ use windows_sys::w;
 
 use crate::flip::{CardDeck, CardFlip, CardTheme, Digits, Face, Status};
 use crate::reminder::{Phase, Reminder, Session};
+use crate::stats::TodaySummary;
 
 pub const WIDTH: i32 = 424;
-pub const HEIGHT: i32 = 320;
+pub const HEIGHT: i32 = 348;
 
 const TEXT_SCALE: i32 = 2;
 
+const STATS: Box2 = Box2::new(208, 24, 32, 32);
 const PIN: Box2 = Box2::new(322, 24, 32, 32);
 const HIDE: Box2 = Box2::new(360, 24, 32, 32);
 const SETTINGS: Box2 = Box2::new(246, 24, 32, 32);
@@ -25,6 +27,7 @@ const FULLSCREEN: Box2 = Box2::new(284, 24, 32, 32);
 const TOGGLE: Box2 = Box2::new(42, 249, 164, 28);
 const SESSION: Box2 = Box2::new(216, 249, 165, 28);
 const TRACK: Box2 = Box2::new(42, 232, 339, 5);
+const TODAY_BAR: Box2 = Box2::new(25, 297, 374, 26);
 
 pub(crate) const WHITE: u32 = 0xf1f8ff;
 pub(crate) const MUTED: u32 = 0xbdcede;
@@ -32,8 +35,9 @@ pub(crate) const MINT: u32 = 0xa2f1dd;
 pub(crate) const WARM: u32 = 0xffd4ae;
 const EXIT_ACCENT: u32 = 0xff6b7a;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
+    Stats,
     Pin,
     Hide,
     Settings,
@@ -64,12 +68,14 @@ pub fn control_at(x: i32, y: i32, dpi: u32, reminder: Reminder) -> Option<Contro
         Control::Session
     };
     [
+        (Some(STATS), Control::Stats),
         (Some(PIN), Control::Pin),
         (Some(HIDE), Control::Hide),
         (Some(SETTINGS), Control::Settings),
         (Some(FULLSCREEN), Control::Fullscreen),
         (toggle, left_control),
         (Some(session), session_control),
+        (Some(TODAY_BAR), Control::Stats),
     ]
     .into_iter()
     .find_map(|(bounds, control)| bounds.filter(|b| b.contains(x, y, dpi)).map(|_| control))
@@ -190,7 +196,12 @@ fn surface_pixel(
     color = mix(color, 0x0d1926, coverage(inset, aa) * 0.45);
     color = mix(color, 0xc3e8f1, (1.0 - inset.abs() / aa).max(0.0) * 0.25);
 
+    let bar = TODAY_BAR.distance(x, y, 12.0);
+    color = mix(color, 0x0d1926, coverage(bar, aa) * 0.36);
+    color = mix(color, 0xc3e8f1, (1.0 - bar.abs() / aa).max(0.0) * 0.16);
+
     for (bounds, radius, tint, strength) in [
+        (STATS, 12.0, 0xb3d3ec, 0.10),
         (PIN, 12.0, 0x93d4d1, 0.16),
         (HIDE, 12.0, 0xb3d3ec, 0.10),
         (SETTINGS, 12.0, 0xb3d3ec, 0.10),
@@ -244,6 +255,14 @@ fn icon_pixels(mut color: u32, x: f32, y: f32, aa: f32) -> u32 {
         let tooth = (dy.atan2(dx) * 8.0).cos().max(0.0);
         let gear = coverage(r - (5.5 + 2.1 * tooth), aa) * coverage(3.0 - r, aa);
         color = mix(color, MUTED, gear);
+    }
+    for (start, end) in [
+        ((219.0, 41.0), (219.0, 45.5)),
+        ((224.0, 34.5), (224.0, 45.5)),
+        ((229.0, 37.5), (229.0, 45.5)),
+    ] {
+        let distance = segment_distance(x, y, start, end);
+        color = mix(color, MUTED, coverage(distance - 1.05, aa));
     }
     color
 }
@@ -451,6 +470,7 @@ struct ChromeKey {
     status_seconds: u64,
     left_button: LeftButton,
     action_label: &'static str,
+    today: TodaySummary,
 }
 
 pub struct Glass {
@@ -459,6 +479,7 @@ pub struct Glass {
     clock: Digits,
     label: Font,
     small: Font,
+    tiny: Font,
     deck: Option<CardDeck>,
     chrome: Vec<u32>,
     chrome_key: Option<ChromeKey>,
@@ -476,6 +497,7 @@ impl Glass {
             clock,
             label: Font::for_layer(dpi, 16, FW_SEMIBOLD)?,
             small: Font::for_layer(dpi, 13, FW_NORMAL)?,
+            tiny: Font::for_layer(dpi, 12, FW_NORMAL)?,
             deck: None,
             chrome: Vec::new(),
             chrome_key: None,
@@ -500,6 +522,7 @@ impl Glass {
         now_ms: u64,
         pinned: bool,
         extend_minutes: u32,
+        today: TodaySummary,
         hide_progress: Option<f32>,
         force: bool,
     ) -> io::Result<()> {
@@ -535,6 +558,7 @@ impl Glass {
             status_seconds: status.seconds,
             left_button,
             action_label: action,
+            today,
         };
         let cards_key = (face.seconds, flips);
         let hide_key = hide_progress.map(|p| (p.clamp(0.0, 1.0) * 1000.0).round() as u16);
@@ -603,6 +627,18 @@ impl Glass {
                 DT_CENTER,
                 &self.small,
             )?;
+            let summary = match today.study_rate_percent() {
+                Some(rate) => Text::format(format_args!(
+                    "专注 {} 次 · 休息 {} 次 · 超频 {} 次 · 好学率 {}%",
+                    today.focus_count, today.rest_count, today.overclock_count, rate
+                )),
+                None => Text::format(format_args!(
+                    "专注 {} 次 · 休息 {} 次 · 超频 {} 次 · 好学率 --",
+                    today.focus_count, today.rest_count, today.overclock_count
+                )),
+            };
+            self.layer
+                .aligned_text(TODAY_BAR, &summary, MUTED, DT_CENTER, &self.tiny)?;
 
             let pixels = self.layer.dib.pixels_ref();
             self.chrome.resize(pixels.len(), 0);
@@ -807,18 +843,18 @@ impl Layer {
 }
 
 pub(crate) struct Text {
-    units: [u16; 48],
+    units: [u16; 64],
     len: usize,
 }
 
 impl Text {
     pub(crate) fn format(args: fmt::Arguments<'_>) -> Self {
         let mut text = Self {
-            units: [0; 48],
+            units: [0; 64],
             len: 0,
         };
         text.write_fmt(args)
-            .expect("widget labels fit in 48 UTF-16 units");
+            .expect("widget labels fit in 64 UTF-16 units");
         text
     }
 
@@ -1105,5 +1141,13 @@ mod tests {
             .count();
         assert!(bright > 50, "expected bright glyph interior, got {bright}");
         assert!(mid > 20, "expected smooth AA border pixels, got {mid}");
+    }
+
+    #[test]
+    fn control_at_hits_stats_icon_and_today_bar() {
+        let reminder = Reminder::idle(45 * 60, Session::Focus);
+        assert_eq!(control_at(224, 40, 96, reminder), Some(Control::Stats));
+        assert_eq!(control_at(212, 310, 96, reminder), Some(Control::Stats));
+        assert_eq!(control_at(262, 40, 96, reminder), Some(Control::Settings));
     }
 }

@@ -14,6 +14,10 @@ mod reminder;
 mod settings;
 #[cfg(windows)]
 mod settings_panel;
+#[cfg(any(windows, test))]
+mod stats;
+#[cfg(windows)]
+mod stats_panel;
 
 #[cfg(windows)]
 fn main() {

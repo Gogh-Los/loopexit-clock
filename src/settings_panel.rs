@@ -8,7 +8,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_UP,
 };
 
-use crate::glass::{Box2, Font, Layer, MINT, MUTED, Text, WHITE, scale};
+use crate::glass::{Box2, Font, Layer, MINT, MUTED, Text, WHITE, mix, scale};
 use crate::reminder::MAX_SECONDS;
 use crate::settings::{NotifyStyle, Settings};
 
@@ -85,6 +85,7 @@ pub struct Panel {
     pub startup: bool,
     pub initial_startup: bool,
     pub drag: Option<Slider>,
+    hover_close: bool,
     selected: Option<usize>,
     layer: Layer,
     title: Font,
@@ -99,6 +100,7 @@ impl Panel {
             startup,
             initial_startup: startup,
             drag: None,
+            hover_close: false,
             selected: None,
             layer: Layer::new(dpi, HEIGHT, false)?,
             title: Font::for_layer(dpi, 22, FW_BOLD)?,
@@ -153,6 +155,25 @@ impl Panel {
                 .contains(point.x, point.y, self.layer.dpi)
                 .then_some(control)
         })
+    }
+
+    pub fn set_hover(&mut self, point: POINT) -> bool {
+        let next = self.drag.is_none() && self.control_at(point) == Some(Control::Close);
+        if next != self.hover_close {
+            self.hover_close = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        if self.hover_close {
+            self.hover_close = false;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn focus_next(&mut self, backwards: bool) {
@@ -227,7 +248,12 @@ impl Panel {
         self.layer.reset();
         self.layer.paint_box(Box2::new(32, 67, 358, 1), OFF);
         self.layer.paint_box(Box2::new(32, 528, 358, 1), OFF);
-        self.layer.paint_box(CLOSE, BUTTON);
+        let close_fill = if self.hover_close {
+            mix(BUTTON, WHITE, 0.14)
+        } else {
+            BUTTON
+        };
+        self.layer.paint_box(CLOSE, close_fill);
         self.layer.paint_box(CANCEL, BUTTON);
         self.layer.paint_box(SAVE, MINT);
         self.layer.paint_box(PREVIEW, BUTTON);
@@ -413,4 +439,22 @@ fn slider_clamps_to_endpoints_and_uses_whole_minutes() {
     for x in 60..=340 {
         assert_eq!(slider_value(x, 60, 340) % SECONDS_PER_MINUTE, 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn close_button_hover_tracks_enter_leave_and_ignores_slider_drag() {
+    let mut panel = Panel::new(96, Settings::default(), false).unwrap();
+    assert!(!panel.hover_close);
+
+    assert!(panel.set_hover(POINT { x: 370, y: 40 }));
+    assert!(panel.hover_close);
+    assert!(!panel.set_hover(POINT { x: 375, y: 42 }));
+
+    assert!(panel.set_hover(POINT { x: 100, y: 100 }));
+    assert!(!panel.hover_close);
+
+    panel.drag = Some(Slider::Focus);
+    assert!(!panel.set_hover(POINT { x: 370, y: 40 }));
+    assert!(!panel.hover_close);
 }
