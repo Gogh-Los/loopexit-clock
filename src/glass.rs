@@ -7,7 +7,9 @@ use std::slice;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect,
+};
 use windows_sys::w;
 
 use crate::flip::{CardDeck, CardFlip, CardTheme, Digits, Face, Status};
@@ -220,7 +222,7 @@ fn surface_pixel(
     alpha << 24 | color
 }
 
-fn segment_distance(x: f32, y: f32, (x1, y1): (f32, f32), (x2, y2): (f32, f32)) -> f32 {
+pub(crate) fn segment_distance(x: f32, y: f32, (x1, y1): (f32, f32), (x2, y2): (f32, f32)) -> f32 {
     let dx = x2 - x1;
     let dy = y2 - y1;
     let position = (((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
@@ -463,6 +465,7 @@ struct ChromeKey {
     month: u16,
     day: u16,
     weekday: u16,
+    seconds: bool,
     pinned: bool,
     progress_width: i32,
     status_label: &'static str,
@@ -471,6 +474,19 @@ struct ChromeKey {
     left_button: LeftButton,
     action_label: &'static str,
     today: TodaySummary,
+    slack_today_secs: Option<u64>,
+}
+
+fn union_rect(acc: &mut Option<RECT>, rect: RECT) {
+    *acc = Some(match *acc {
+        Some(existing) => RECT {
+            left: existing.left.min(rect.left),
+            top: existing.top.min(rect.top),
+            right: existing.right.max(rect.right),
+            bottom: existing.bottom.max(rect.bottom),
+        },
+        None => rect,
+    });
 }
 
 pub struct Glass {
@@ -481,10 +497,10 @@ pub struct Glass {
     small: Font,
     tiny: Font,
     deck: Option<CardDeck>,
-    chrome: Vec<u32>,
     chrome_key: Option<ChromeKey>,
     last_cards: Option<(bool, [CardFlip; 3])>,
     last_hide: Option<u16>,
+    presented_once: bool,
 }
 
 impl Glass {
@@ -499,10 +515,10 @@ impl Glass {
             small: Font::for_layer(dpi, 13, FW_NORMAL)?,
             tiny: Font::for_layer(dpi, 12, FW_NORMAL)?,
             deck: None,
-            chrome: Vec::new(),
             chrome_key: None,
             last_cards: None,
             last_hide: None,
+            presented_once: false,
         })
     }
 
@@ -510,6 +526,7 @@ impl Glass {
         self.chrome_key = None;
         self.last_cards = None;
         self.last_hide = None;
+        self.presented_once = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -521,13 +538,51 @@ impl Glass {
         reminder: Reminder,
         now_ms: u64,
         pinned: bool,
+        focus_seconds: u32,
         extend_minutes: u32,
         today: TodaySummary,
+        slacking_ms: Option<u64>,
+        slack_today_secs: Option<u64>,
         hide_progress: Option<f32>,
         force: bool,
     ) -> io::Result<()> {
+        if let Some(dirty) = self.render_to_surface(
+            face,
+            flips,
+            reminder,
+            now_ms,
+            pinned,
+            focus_seconds,
+            extend_minutes,
+            today,
+            slacking_ms,
+            slack_today_secs,
+            hide_progress,
+            force,
+        )? {
+            self.layer.present_layered(hwnd, dirty)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_to_surface(
+        &mut self,
+        face: Face,
+        flips: [CardFlip; 3],
+        reminder: Reminder,
+        now_ms: u64,
+        pinned: bool,
+        focus_seconds: u32,
+        extend_minutes: u32,
+        today: TodaySummary,
+        slacking_ms: Option<u64>,
+        slack_today_secs: Option<u64>,
+        hide_progress: Option<f32>,
+        force: bool,
+    ) -> io::Result<Option<Option<RECT>>> {
         let (value, total) = reminder.progress(now_ms);
-        let status = Status::new(reminder, now_ms);
+        let status = Status::new(reminder, now_ms, focus_seconds, slacking_ms);
         let width = (value * TRACK.width as u64 / total) as i32;
         let (toggle, session) = actions(reminder);
         let left_button = if toggle.is_none() {
@@ -551,6 +606,7 @@ impl Glass {
             month: face.local.wMonth,
             day: face.local.wDay,
             weekday: face.local.wDayOfWeek,
+            seconds: face.seconds,
             pinned,
             progress_width: width,
             status_label: status.label,
@@ -559,18 +615,20 @@ impl Glass {
             left_button,
             action_label: action,
             today,
+            slack_today_secs,
         };
         let cards_key = (face.seconds, flips);
         let hide_key = hide_progress.map(|p| (p.clamp(0.0, 1.0) * 1000.0).round() as u16);
         if !force
+            && self.presented_once
             && self.chrome_key == Some(chrome_key)
             && self.last_cards == Some(cards_key)
             && self.last_hide == hide_key
         {
-            return Ok(());
+            return Ok(None);
         }
 
-        if self.chrome_key != Some(chrome_key) {
+        if !self.presented_once || self.chrome_key != Some(chrome_key) {
             self.layer.reset();
             self.layer.paint_hide_minus();
             if width > 0 {
@@ -602,7 +660,7 @@ impl Glass {
             self.layer
                 .text(&self.label, 42, 202, &Text::from(status.label), WHITE)?;
             self.layer.aligned_text(
-                Box2::new(319, 202, 62, 22),
+                Box2::new(291, 202, 90, 22),
                 &countdown,
                 status.tint,
                 DT_RIGHT,
@@ -627,12 +685,29 @@ impl Glass {
                 DT_CENTER,
                 &self.small,
             )?;
-            let summary = match today.study_rate_percent() {
-                Some(rate) => Text::format(format_args!(
+            let summary = match (today.study_rate_percent(), slack_today_secs) {
+                (Some(rate), Some(slack_secs)) => Text::format(format_args!(
+                    "专注 {} 次 · 休息 {} 次 · 超频 {} 次 · 好学率 {}% · 摸鱼 {:02}:{:02}",
+                    today.focus_count,
+                    today.rest_count,
+                    today.overclock_count,
+                    rate,
+                    slack_secs / 60,
+                    slack_secs % 60
+                )),
+                (None, Some(slack_secs)) => Text::format(format_args!(
+                    "专注 {} 次 · 休息 {} 次 · 超频 {} 次 · 好学率 -- · 摸鱼 {:02}:{:02}",
+                    today.focus_count,
+                    today.rest_count,
+                    today.overclock_count,
+                    slack_secs / 60,
+                    slack_secs % 60
+                )),
+                (Some(rate), None) => Text::format(format_args!(
                     "专注 {} 次 · 休息 {} 次 · 超频 {} 次 · 好学率 {}%",
                     today.focus_count, today.rest_count, today.overclock_count, rate
                 )),
-                None => Text::format(format_args!(
+                (None, None) => Text::format(format_args!(
                     "专注 {} 次 · 休息 {} 次 · 超频 {} 次 · 好学率 --",
                     today.focus_count, today.rest_count, today.overclock_count
                 )),
@@ -640,54 +715,143 @@ impl Glass {
             self.layer
                 .aligned_text(TODAY_BAR, &summary, MUTED, DT_CENTER, &self.tiny)?;
 
-            let pixels = self.layer.dib.pixels_ref();
-            self.chrome.resize(pixels.len(), 0);
-            self.chrome.copy_from_slice(pixels);
+            if self
+                .deck
+                .as_ref()
+                .is_none_or(|deck| deck.seconds != face.seconds)
+            {
+                self.deck = Some(CardDeck::new(
+                    Box2::new(32, 80, 360, 98).physical(self.dpi),
+                    scale(10, self.dpi),
+                    face.seconds,
+                    CardTheme::glass(self.dpi),
+                ));
+            }
+            if let Some(deck) = self.deck.as_mut() {
+                deck.draw_into(
+                    self.layer.dib.pixels(),
+                    self.layer.width as usize,
+                    &self.clock,
+                    flips,
+                )?;
+            }
+            if let Some(progress) = hide_progress {
+                self.layer.paint_hide_hold(progress);
+            }
+            ok(unsafe { GdiFlush() })?;
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: self.layer.width,
+                bottom: self.layer.height,
+            };
+            self.layer.premultiply_rect(full);
             self.chrome_key = Some(chrome_key);
-        } else {
-            self.layer.dib.pixels().copy_from_slice(&self.chrome);
+            self.last_cards = Some(cards_key);
+            self.last_hide = hide_key;
+            self.presented_once = true;
+            return Ok(Some(None));
         }
 
-        if self
-            .deck
-            .as_ref()
-            .is_none_or(|deck| deck.seconds != face.seconds)
-        {
-            self.deck = Some(CardDeck::new(
-                Box2::new(32, 80, 360, 98).physical(self.dpi),
-                scale(10, self.dpi),
-                face.seconds,
-                CardTheme::glass(self.dpi),
-            ));
-        }
+        let mut dirty: Option<RECT> = None;
+        let prev_flips = self.last_cards.map(|(_, prev)| prev);
         if let Some(deck) = self.deck.as_mut() {
-            deck.draw_into(
-                self.layer.dib.pixels(),
-                self.layer.width as usize,
-                &self.clock,
-                flips,
-            )?;
+            let stride = self.layer.width as usize;
+            for index in 0..deck.card_count() {
+                if prev_flips.is_none_or(|prev| prev[index] != flips[index]) {
+                    let rect = deck.card_rect(index);
+                    self.layer.restore_rect(rect);
+                    deck.draw_card_at(
+                        index,
+                        self.layer.dib.pixels(),
+                        stride,
+                        &self.clock,
+                        flips[index],
+                    )?;
+                    self.layer.premultiply_rect(rect);
+                    union_rect(&mut dirty, rect);
+                }
+            }
         }
-        if let Some(progress) = hide_progress {
-            self.layer.paint_hide_hold(progress);
+        if hide_key != self.last_hide {
+            let hide_rect = Box2::new(356, 20, 40, 40).physical(self.dpi);
+            if let Some(progress) = hide_progress {
+                self.layer.paint_hide_hold(progress);
+            } else {
+                self.layer.restore_rect(hide_rect);
+                self.layer.paint_hide_minus();
+            }
+            self.layer.premultiply_rect(hide_rect);
+            union_rect(&mut dirty, hide_rect);
         }
         self.last_cards = Some(cards_key);
         self.last_hide = hide_key;
-
-        self.layer.present(hwnd)
+        if force {
+            Ok(Some(None))
+        } else {
+            Ok(dirty.map(Some))
+        }
     }
 }
 
 impl Layer {
+    pub(crate) fn clamp_rect(&self, rect: RECT) -> Option<RECT> {
+        let clamped = RECT {
+            left: rect.left.max(0),
+            top: rect.top.max(0),
+            right: rect.right.min(self.width),
+            bottom: rect.bottom.min(self.height),
+        };
+        (clamped.left < clamped.right && clamped.top < clamped.bottom).then_some(clamped)
+    }
+
+    pub(crate) fn restore_rect(&mut self, rect: RECT) {
+        let Some(rect) = self.clamp_rect(rect) else {
+            return;
+        };
+        let stride = self.width as usize;
+        let width = (rect.right - rect.left) as usize;
+        let pixels = self.dib.pixels();
+        for y in rect.top as usize..rect.bottom as usize {
+            let start = y * stride + rect.left as usize;
+            pixels[start..start + width].copy_from_slice(&self.backdrop[start..start + width]);
+        }
+    }
+
+    pub(crate) fn premultiply_rect(&mut self, rect: RECT) {
+        let Some(rect) = self.clamp_rect(rect) else {
+            return;
+        };
+        let stride = self.width as usize;
+        let width = (rect.right - rect.left) as usize;
+        let pixels = self.dib.pixels();
+        for y in rect.top as usize..rect.bottom as usize {
+            let start = y * stride + rect.left as usize;
+            for (pixel, base) in pixels[start..start + width]
+                .iter_mut()
+                .zip(&self.backdrop[start..start + width])
+            {
+                let alpha = base >> 24;
+                let red_blue = (((*pixel & 0xff00ff) * (alpha + 1)) >> 8) & 0xff00ff;
+                let green = (((*pixel & 0xff00) * (alpha + 1)) >> 8) & 0xff00;
+                *pixel = (alpha << 24) | red_blue | green;
+            }
+        }
+    }
+
     pub(crate) fn present(&mut self, hwnd: HWND) -> io::Result<()> {
         ok(unsafe { GdiFlush() })?;
-        for (pixel, base) in self.dib.pixels().iter_mut().zip(&self.backdrop) {
-            let alpha = base >> 24;
-            let red_blue = (((*pixel & 0xff00ff) * (alpha + 1)) >> 8) & 0xff00ff;
-            let green = (((*pixel & 0xff00) * (alpha + 1)) >> 8) & 0xff00;
-            *pixel = (alpha << 24) | red_blue | green;
-        }
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        };
+        self.premultiply_rect(full);
+        self.present_layered(hwnd, None)
+    }
 
+    pub(crate) fn present_layered(&self, hwnd: HWND, dirty: Option<RECT>) -> io::Result<()> {
         let size = SIZE {
             cx: self.width,
             cy: self.height,
@@ -699,19 +863,38 @@ impl Layer {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        ok(unsafe {
-            UpdateLayeredWindow(
-                hwnd,
-                null_mut(),
-                std::ptr::null(),
-                &size,
-                self.dib.dc,
-                &origin,
-                0,
-                &blend,
-                ULW_ALPHA,
-            )
-        })
+        if let Some(dirty) = dirty {
+            let Some(dirty) = self.clamp_rect(dirty) else {
+                return Ok(());
+            };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: null_mut(),
+                pptDst: std::ptr::null(),
+                psize: &size,
+                hdcSrc: self.dib.dc,
+                pptSrc: &origin,
+                crKey: 0,
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &dirty,
+            };
+            ok(unsafe { UpdateLayeredWindowIndirect(hwnd, &info) })
+        } else {
+            ok(unsafe {
+                UpdateLayeredWindow(
+                    hwnd,
+                    null_mut(),
+                    std::ptr::null(),
+                    &size,
+                    self.dib.dc,
+                    &origin,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                )
+            })
+        }
     }
 
     pub(crate) fn aligned_text(
@@ -878,6 +1061,8 @@ pub(crate) struct Dib {
     bitmap: HBITMAP,
     pixels: *mut u32,
     len: usize,
+    width: i32,
+    height: i32,
 }
 
 impl Dib {
@@ -891,6 +1076,8 @@ impl Dib {
             bitmap: null_mut(),
             pixels: null_mut(),
             len: (width * height) as usize,
+            width,
+            height,
         };
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -924,6 +1111,7 @@ impl Dib {
         unsafe { slice::from_raw_parts_mut(self.pixels, self.len) }
     }
 
+    #[cfg(test)]
     pub(crate) fn pixels_ref(&self) -> &[u32] {
         // The bitmap owns this buffer. The caller flushes any batched GDI writes before reading it.
         unsafe { slice::from_raw_parts(self.pixels, self.len) }
@@ -1020,6 +1208,32 @@ pub(crate) fn draw_supersampled_text(
     format: DRAW_TEXT_FORMAT,
     font: &Font,
 ) -> io::Result<()> {
+    let mut temp_mask = None;
+    draw_supersampled_text_with_mask(
+        dst,
+        dst_width,
+        dst_height,
+        bounds,
+        units,
+        rgb,
+        format,
+        font,
+        &mut temp_mask,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_supersampled_text_with_mask(
+    dst: &mut [u32],
+    dst_width: i32,
+    dst_height: i32,
+    bounds: RECT,
+    units: &[u16],
+    rgb: u32,
+    format: DRAW_TEXT_FORMAT,
+    font: &Font,
+    mask_slot: &mut Option<Dib>,
+) -> io::Result<()> {
     let left = bounds.left.max(0);
     let top = bounds.top.max(0);
     let right = bounds.right.min(dst_width);
@@ -1031,7 +1245,15 @@ pub(crate) fn draw_supersampled_text(
     }
     let mask_w = box_w * TEXT_SCALE;
     let mask_h = box_h * TEXT_SCALE;
-    let mut mask = Dib::new(mask_w, mask_h)?;
+    if mask_slot
+        .as_ref()
+        .is_none_or(|mask| mask.width < mask_w || mask.height < mask_h)
+    {
+        let alloc_w = mask_slot.as_ref().map_or(mask_w, |m| m.width.max(mask_w));
+        let alloc_h = mask_slot.as_ref().map_or(mask_h, |m| m.height.max(mask_h));
+        *mask_slot = Some(Dib::new(alloc_w, alloc_h)?);
+    }
+    let mask = mask_slot.as_mut().unwrap();
     let dc = mask.dc;
     let _selected = Selected::new(dc, font.0)?;
     let mut rect = RECT {
@@ -1053,7 +1275,7 @@ pub(crate) fn draw_supersampled_text(
         ok(GdiFlush())?;
     }
 
-    let stride = mask_w as usize;
+    let stride = mask.width as usize;
     let dst_stride = dst_width as usize;
     let samples = mask.pixels();
     for y in 0..box_h as usize {
@@ -1149,5 +1371,239 @@ mod tests {
         assert_eq!(control_at(224, 40, 96, reminder), Some(Control::Stats));
         assert_eq!(control_at(212, 310, 96, reminder), Some(Control::Stats));
         assert_eq!(control_at(262, 40, 96, reminder), Some(Control::Settings));
+    }
+
+    #[test]
+    fn incremental_card_and_hide_updates_match_full_redraw_bit_for_bit() {
+        let mut inc = Glass::new(144).unwrap();
+        let mut full = Glass::new(144).unwrap();
+        let reminder = Reminder::idle(45 * 60, Session::Focus);
+        let today = TodaySummary {
+            focus_count: 2,
+            rest_count: 1,
+            overclock_count: 0,
+            focus_alerts: 2,
+        };
+        let local = windows_sys::Win32::Foundation::SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 14,
+            wDayOfWeek: 1,
+            wHour: 11,
+            wMinute: 20,
+            wSecond: 58,
+            wMilliseconds: 0,
+        };
+        let face = Face {
+            local,
+            seconds: true,
+        };
+
+        let frames = [
+            (
+                [
+                    CardFlip {
+                        before: 11,
+                        current: 11,
+                        progress: 1.0,
+                    },
+                    CardFlip {
+                        before: 20,
+                        current: 20,
+                        progress: 1.0,
+                    },
+                    CardFlip {
+                        before: 58,
+                        current: 58,
+                        progress: 1.0,
+                    },
+                ],
+                None,
+            ),
+            (
+                [
+                    CardFlip {
+                        before: 11,
+                        current: 11,
+                        progress: 1.0,
+                    },
+                    CardFlip {
+                        before: 20,
+                        current: 20,
+                        progress: 1.0,
+                    },
+                    CardFlip {
+                        before: 58,
+                        current: 59,
+                        progress: 0.25,
+                    },
+                ],
+                Some(0.35),
+            ),
+            (
+                [
+                    CardFlip {
+                        before: 11,
+                        current: 11,
+                        progress: 1.0,
+                    },
+                    CardFlip {
+                        before: 20,
+                        current: 20,
+                        progress: 1.0,
+                    },
+                    CardFlip {
+                        before: 58,
+                        current: 59,
+                        progress: 0.75,
+                    },
+                ],
+                Some(0.8),
+            ),
+            (
+                [
+                    CardFlip {
+                        before: 11,
+                        current: 11,
+                        progress: 1.0,
+                    },
+                    CardFlip {
+                        before: 20,
+                        current: 20,
+                        progress: 1.0,
+                    },
+                    CardFlip {
+                        before: 59,
+                        current: 59,
+                        progress: 1.0,
+                    },
+                ],
+                None,
+            ),
+        ];
+
+        for (step, (flips, hide)) in frames.into_iter().enumerate() {
+            let inc_res = inc
+                .render_to_surface(
+                    face,
+                    flips,
+                    reminder,
+                    0,
+                    true,
+                    45 * 60,
+                    5,
+                    today,
+                    None,
+                    None,
+                    hide,
+                    false,
+                )
+                .unwrap();
+            assert!(inc_res.is_some(), "step {step} expected surface update");
+
+            full.reset_cache();
+            full.render_to_surface(
+                face,
+                flips,
+                reminder,
+                0,
+                true,
+                45 * 60,
+                5,
+                today,
+                None,
+                None,
+                hide,
+                true,
+            )
+            .unwrap();
+
+            assert_eq!(
+                inc.layer.dib.pixels_ref(),
+                full.layer.dib.pixels_ref(),
+                "mismatch at step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn rest_finished_renders_normal_and_supervise_modes() {
+        let mut glass = Glass::new(96).unwrap();
+        let mut rest = Reminder::new(60, Session::Rest, 0);
+        assert!(rest.update(60_000));
+        let face = Face {
+            local: windows_sys::Win32::Foundation::SYSTEMTIME {
+                wYear: 2026,
+                wMonth: 12,
+                wDay: 14,
+                wDayOfWeek: 1,
+                wHour: 11,
+                wMinute: 20,
+                wSecond: 0,
+                wMilliseconds: 0,
+            },
+            seconds: true,
+        };
+        let flips = [
+            CardFlip {
+                before: 11,
+                current: 11,
+                progress: 1.0,
+            },
+            CardFlip {
+                before: 20,
+                current: 20,
+                progress: 1.0,
+            },
+            CardFlip {
+                before: 0,
+                current: 0,
+                progress: 1.0,
+            },
+        ];
+        let today = TodaySummary {
+            focus_count: 12,
+            rest_count: 11,
+            overclock_count: 10,
+            focus_alerts: 12,
+        };
+        assert!(
+            glass
+                .render_to_surface(
+                    face,
+                    flips,
+                    rest,
+                    60_000,
+                    true,
+                    45 * 60,
+                    5,
+                    today,
+                    None,
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            glass
+                .render_to_surface(
+                    face,
+                    flips,
+                    rest,
+                    150_000,
+                    true,
+                    45 * 60,
+                    5,
+                    today,
+                    Some(90_000),
+                    Some(3690),
+                    None,
+                    false,
+                )
+                .unwrap()
+                .is_some()
+        );
     }
 }

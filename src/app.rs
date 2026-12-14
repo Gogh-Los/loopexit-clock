@@ -7,7 +7,8 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, SYSTEMTIME, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    POINT, RECT, RPC_E_CHANGED_MODE, SYSTEMTIME, SetLastError, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -17,6 +18,7 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
@@ -40,8 +42,27 @@ use crate::settings_panel::{self, Control as SettingControl, Panel, Slider};
 use crate::stats::{self, Date, StatsStore};
 use crate::stats_panel::{self, Action as StatsAction, KeyOutcome, StatsPanel};
 
+#[cfg(not(debug_assertions))]
 const CLASS: *const u16 = w!("LoopExit.Clock.Widget");
+#[cfg(not(debug_assertions))]
 const TITLE: *const u16 = w!("LoopExit 桌面时钟");
+#[cfg(not(debug_assertions))]
+const INSTANCE_MUTEX: *const u16 = w!(r"Local\LoopExit.Clock.SingleInstance");
+#[cfg(not(debug_assertions))]
+const ACTIVATE_MESSAGE: *const u16 = w!("LoopExit.Clock.Activate");
+#[cfg(not(debug_assertions))]
+const TRAY_TIP: &str = "LoopExit · 桌面时钟";
+
+#[cfg(debug_assertions)]
+const CLASS: *const u16 = w!("LoopExit.Clock.Widget.Debug");
+#[cfg(debug_assertions)]
+const TITLE: *const u16 = w!("LoopExit 桌面时钟 (Debug)");
+#[cfg(debug_assertions)]
+const INSTANCE_MUTEX: *const u16 = w!(r"Local\LoopExit.Clock.SingleInstance.Debug");
+#[cfg(debug_assertions)]
+const ACTIVATE_MESSAGE: *const u16 = w!("LoopExit.Clock.Activate.Debug");
+#[cfg(debug_assertions)]
+const TRAY_TIP: &str = "LoopExit (Debug) · 桌面时钟";
 const TIMER: usize = 1;
 const TRAY_EVENT: u32 = WM_APP + 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
@@ -81,11 +102,68 @@ fn hide_hold_state(elapsed: Duration) -> HideHold {
     }
 }
 
+struct SingleInstance(HANDLE);
+
+impl SingleInstance {
+    fn acquire(name: *const u16) -> io::Result<Option<Self>> {
+        unsafe { SetLastError(0) };
+        let handle = unsafe { CreateMutexW(null(), 0, name) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(handle) };
+            return Ok(None);
+        }
+        Ok(Some(Self(handle)))
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn activate_existing_instance(activate_message: u32) {
+    for attempt in 0..5 {
+        let existing = unsafe { FindWindowW(CLASS, null()) };
+        if !existing.is_null() {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(existing, &mut pid);
+                if pid != 0 {
+                    AllowSetForegroundWindow(pid);
+                }
+                PostMessageW(existing, activate_message, 0, 0);
+            }
+            return;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 pub fn run() -> io::Result<()> {
     let mut settings = Settings::load();
     if let Some(minutes) = start_minutes()? {
         settings.focus = minutes * 60;
     }
+    let activate_instance = unsafe { RegisterWindowMessageW(ACTIVATE_MESSAGE) };
+    if activate_instance == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let Some(_single_instance) = SingleInstance::acquire(INSTANCE_MUTEX)? else {
+        activate_existing_instance(activate_instance);
+        return Ok(());
+    };
+    #[cfg(debug_assertions)]
+    let _debug_stats_dir = stats::DebugStatsDir::create_seeded()?;
+    #[cfg(debug_assertions)]
+    let stats_store = StatsStore::load_from(_debug_stats_dir.stats_path());
+    #[cfg(not(debug_assertions))]
+    let stats_store = StatsStore::load();
     if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -120,16 +198,21 @@ pub fn run() -> io::Result<()> {
         glass: RefCell::new(None),
         clock: RefCell::new(FlipTracker::new()),
         alert: RefCell::new(None),
-        stats: RefCell::new(StatsStore::load()),
+        stats: RefCell::new(stats_store),
+        slack: Cell::new(SlackTracker::new(local_date())),
         instance,
         icon,
         arrow: cursor,
         hand,
         taskbar_created,
+        activate_instance,
         tray_added: Cell::new(false),
         pinned: Cell::new(true),
         minimized: Cell::new(false),
+        timer_suppressed: Cell::new(false),
+        in_modal_loop: Cell::new(false),
         hide_hold: Cell::new(None),
+        ignore_lbuttonup: Cell::new(false),
         ready: Cell::new(false),
         error: Cell::new(None),
     };
@@ -162,6 +245,12 @@ pub fn run() -> io::Result<()> {
                 app.refresh(hwnd, false)?;
             }
         } else {
+            if app.timer_suppressed.get() {
+                app.refresh(hwnd, false)?;
+                if app.animating(hwnd) {
+                    continue;
+                }
+            }
             match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
                 -1 => return Err(io::Error::last_os_error()),
                 0 => return app.error.take().map_or(Ok(()), Err),
@@ -243,6 +332,87 @@ fn awake_ms() -> u64 {
     let mut ticks = 0;
     unsafe { QueryUnbiasedInterruptTimePrecise(&mut ticks) };
     ticks / 10_000
+}
+
+fn local_date() -> Date {
+    let mut local = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut local) };
+    Date::from_systemtime(local)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlackTracker {
+    date: Date,
+    accumulated_ms: u64,
+    active_since_ms: Option<u64>,
+}
+
+impl SlackTracker {
+    fn new(date: Date) -> Self {
+        Self {
+            date,
+            accumulated_ms: 0,
+            active_since_ms: None,
+        }
+    }
+
+    fn sync_date(&mut self, today: Date, now_ms: u64) {
+        if self.date != today {
+            self.date = today;
+            self.accumulated_ms = 0;
+            if self.active_since_ms.is_some() {
+                self.active_since_ms = Some(now_ms);
+            }
+        }
+    }
+
+    fn start(&mut self, today: Date, now_ms: u64) {
+        self.sync_date(today, now_ms);
+        if self.active_since_ms.is_none() {
+            self.active_since_ms = Some(now_ms);
+        }
+    }
+
+    fn stop(&mut self, today: Date, now_ms: u64) {
+        self.sync_date(today, now_ms);
+        if let Some(started) = self.active_since_ms.take() {
+            self.accumulated_ms = self.accumulated_ms.saturating_add(now_ms.saturating_sub(started));
+        }
+    }
+
+    fn reset(&mut self, today: Date, now_ms: u64) {
+        self.date = today;
+        self.accumulated_ms = 0;
+        if self.active_since_ms.is_some() {
+            self.active_since_ms = Some(now_ms);
+        }
+    }
+
+    fn current_ms(self, now_ms: u64) -> Option<u64> {
+        self.active_since_ms.map(|started| now_ms.saturating_sub(started))
+    }
+
+    fn today_total_ms(self, now_ms: u64) -> u64 {
+        self.accumulated_ms.saturating_add(self.current_ms(now_ms).unwrap_or(0))
+    }
+}
+
+fn countdown_tick_ms(reminder: Reminder, slacking_ms: Option<u64>, now: u64) -> Option<u32> {
+    let countdown = matches!(reminder.phase, Phase::Running { .. }).then(|| {
+        let rem = reminder.remaining_ms(now);
+        if rem == 0 {
+            1
+        } else {
+            (((rem - 1) % 1000) + 1) as u32
+        }
+    });
+    let slacking = slacking_ms.map(|elapsed| (1000 - (elapsed % 1000)) as u32);
+    match (countdown, slacking) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn visible(hwnd: HWND) -> bool {
@@ -328,17 +498,38 @@ struct App {
     clock: RefCell<FlipTracker>,
     alert: RefCell<Option<AlertWindow>>,
     stats: RefCell<StatsStore>,
+    slack: Cell<SlackTracker>,
     instance: HINSTANCE,
     icon: HICON,
     arrow: HCURSOR,
     hand: HCURSOR,
     taskbar_created: u32,
+    activate_instance: u32,
     tray_added: Cell<bool>,
     pinned: Cell<bool>,
     minimized: Cell<bool>,
+    timer_suppressed: Cell<bool>,
+    in_modal_loop: Cell<bool>,
     hide_hold: Cell<Option<Instant>>,
+    ignore_lbuttonup: Cell<bool>,
     ready: Cell<bool>,
     error: Cell<Option<io::Error>>,
+}
+
+fn is_panel_owned_input(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_LBUTTONUP
+            | WM_MOUSEMOVE
+            | WM_NCMOUSEMOVE
+            | WM_RBUTTONDOWN
+            | WM_NCRBUTTONUP
+            | WM_CONTEXTMENU
+            | WM_KEYDOWN
+            | WM_CAPTURECHANGED
+    )
 }
 
 impl App {
@@ -355,7 +546,9 @@ impl App {
             return true;
         }
         let face = self.face();
-        self.clock.borrow().needs_vsync(face.local, face.seconds)
+        self.clock
+            .try_borrow()
+            .is_ok_and(|clock| clock.needs_vsync(face.local, face.seconds))
     }
 
     fn cancel_hide_hold(&self, hwnd: HWND, release_capture: bool) -> io::Result<()> {
@@ -375,7 +568,7 @@ impl App {
         }
     }
 
-    fn refresh(&self, hwnd: HWND, draw: bool) -> io::Result<()> {
+    fn refresh(&self, hwnd: HWND, force: bool) -> io::Result<()> {
         let (hide_progress, hold_delay) = match self.hide_hold.get() {
             Some(started) => {
                 match hide_hold_state(Instant::now().saturating_duration_since(started)) {
@@ -395,28 +588,55 @@ impl App {
         };
         let now = awake_ms();
         let reminder = self.update_reminder(hwnd, now);
-        let draw = draw || visible(hwnd);
+        let face = self.face();
+        let today_date = Date::from_systemtime(face.local);
+        let mut slack = self.slack.get();
+        slack.sync_date(today_date, now);
+        self.slack.set(slack);
+        let settings = self.settings.get();
+        let slacking_ms = slack.current_ms(now);
+        let slack_today_secs = settings.supervise.then(|| slack.today_total_ms(now) / 1000);
+        if let Ok(mut stats) = self.stats.try_borrow_mut() {
+            let instant_now = Instant::now();
+            stats.flush_if_dirty(instant_now);
+            stats.reload_if_changed(instant_now);
+        }
+        let should_draw = force || visible(hwnd);
         let mut clock_delay = None;
-        if draw {
-            let face = self.face();
+        if should_draw {
             let dpi = unsafe { GetDpiForWindow(hwnd) };
             if dpi == 0 {
                 return Err(io::Error::last_os_error());
             }
+            let tick_ms = countdown_tick_ms(reminder, slacking_ms, now);
             if self.panel_return.get().is_some() {
                 self.draw_panel(hwnd, dpi)?;
             } else if self.fullscreen.get().is_some() {
-                let flips =
-                    self.clock
-                        .borrow_mut()
-                        .sample(face.local, face.seconds, Instant::now());
-                clock_delay = Some(self.clock.borrow().next_delay(face.local, face.seconds));
+                let flips = self
+                    .clock
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut clock| clock.sample(face.local, face.seconds, Instant::now()));
+                clock_delay = self
+                    .clock
+                    .try_borrow()
+                    .ok()
+                    .map(|clock| clock.next_delay(face.local, face.seconds, tick_ms));
                 let mut client = RECT::default();
                 glass::ok(unsafe { GetClientRect(hwnd, &mut client) })?;
-                let dirty = if let Ok(mut full) = self.full_clock.try_borrow_mut()
+                let dirty = if let Some(flips) = flips
+                    && let Ok(mut full) = self.full_clock.try_borrow_mut()
                     && let Some(full) = prepare_full(hwnd, &mut full, client, dpi, face.seconds)?
                 {
-                    full.invalidate(hwnd, client, flips, reminder, now)
+                    full.invalidate(
+                        hwnd,
+                        client,
+                        flips,
+                        reminder,
+                        now,
+                        settings.focus,
+                        slacking_ms,
+                    )
                 } else {
                     false
                 };
@@ -424,20 +644,28 @@ impl App {
                     unsafe { UpdateWindow(hwnd) };
                 }
             } else if let Ok(mut surface) = self.glass.try_borrow_mut() {
-                let flips =
-                    self.clock
-                        .borrow_mut()
-                        .sample(face.local, face.seconds, Instant::now());
-                clock_delay = Some(self.clock.borrow().next_delay(face.local, face.seconds));
+                let flips = self
+                    .clock
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut clock| clock.sample(face.local, face.seconds, Instant::now()));
+                clock_delay = self
+                    .clock
+                    .try_borrow()
+                    .ok()
+                    .map(|clock| clock.next_delay(face.local, face.seconds, tick_ms));
                 // Synchronous window messages can reenter while presenting the surface.
                 if surface.as_ref().is_none_or(|glass| glass.dpi != dpi) {
                     *surface = Some(Glass::new(dpi)?);
                 }
-                if let Some(glass) = surface.as_mut() {
+                if let Some(glass) = surface.as_mut()
+                    && let Some(flips) = flips
+                {
                     let today = self
                         .stats
-                        .borrow()
-                        .today_summary(Date::from_systemtime(face.local));
+                        .try_borrow()
+                        .map(|stats| stats.today_summary(today_date))
+                        .unwrap_or_default();
                     glass.draw(
                         hwnd,
                         face,
@@ -445,31 +673,50 @@ impl App {
                         reminder,
                         now,
                         self.pinned.get(),
-                        self.settings.get().extend / 60,
+                        settings.focus,
+                        settings.extend / 60,
                         today,
+                        slacking_ms,
+                        slack_today_secs,
                         hide_progress,
-                        draw,
+                        force,
                     )?;
                 }
             }
         }
 
-        let deadline_delay = match reminder.phase {
-            Phase::Running { deadline_ms } => Some(deadline_ms.saturating_sub(awake_ms()) as u32),
-            _ => None,
-        };
-        let delay = clock_delay
-            .into_iter()
-            .chain(deadline_delay)
-            .chain(hold_delay)
-            .min();
-        unsafe {
-            if let Some(delay) = delay {
-                if SetTimer(hwnd, TIMER, delay, None) == 0 {
-                    return Err(io::Error::last_os_error());
+        if self.animating(hwnd) && !self.in_modal_loop.get() {
+            if !self.timer_suppressed.replace(true) {
+                unsafe { KillTimer(hwnd, TIMER) };
+            }
+        } else {
+            self.timer_suppressed.set(false);
+            let deadline_delay = match reminder.phase {
+                Phase::Running { deadline_ms } => {
+                    Some(deadline_ms.saturating_sub(awake_ms()) as u32)
                 }
-            } else {
-                KillTimer(hwnd, TIMER);
+                _ => None,
+            };
+            let dirty_retry_delay = self
+                .stats
+                .try_borrow()
+                .ok()
+                .is_some_and(|stats| stats.is_dirty())
+                .then_some(10_000u32);
+            let delay = clock_delay
+                .into_iter()
+                .chain(deadline_delay)
+                .chain(hold_delay)
+                .chain(dirty_retry_delay)
+                .min();
+            unsafe {
+                if let Some(delay) = delay {
+                    if SetTimer(hwnd, TIMER, delay, None) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else {
+                    KillTimer(hwnd, TIMER);
+                }
             }
         }
         Ok(())
@@ -496,23 +743,24 @@ impl App {
             let duration_min = timer.seconds / 60;
             match timer.session {
                 Session::Focus if !timer.overclock => {
-                    self.stats.borrow_mut().record_focus_complete(
-                        today,
-                        duration_min,
-                        timer.sat_minutes(),
-                    );
+                    if let Ok(mut stats) = self.stats.try_borrow_mut() {
+                        stats.record_focus_complete(today, duration_min, timer.sat_minutes());
+                    }
                 }
                 Session::Focus => {
-                    self.stats.borrow_mut().record_overclock_complete(
-                        today,
-                        duration_min,
-                        timer.sat_minutes(),
-                    );
+                    if let Ok(mut stats) = self.stats.try_borrow_mut() {
+                        stats.record_overclock_complete(today, duration_min, timer.sat_minutes());
+                    }
                 }
                 Session::Rest => {
-                    self.stats
-                        .borrow_mut()
-                        .record_rest_complete(today, duration_min);
+                    if let Ok(mut stats) = self.stats.try_borrow_mut() {
+                        stats.record_rest_complete(today, duration_min);
+                    }
+                    if self.settings.get().supervise {
+                        let mut slack = self.slack.get();
+                        slack.start(today, now);
+                        self.slack.set(slack);
+                    }
                 }
             }
             self.notify(hwnd, timer);
@@ -570,7 +818,12 @@ impl App {
                 InvalidateRect(hwnd, null(), 0);
             }
         } else {
-            self.full_clock.borrow_mut().take();
+            let old = self
+                .full_clock
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut full| full.take());
+            drop(old);
         }
         if let Ok(mut glass) = self.glass.try_borrow_mut()
             && let Some(glass) = glass.as_mut()
@@ -591,6 +844,9 @@ impl App {
     }
 
     fn open_stats(&self, hwnd: HWND) -> io::Result<()> {
+        if let Ok(mut stats) = self.stats.try_borrow_mut() {
+            stats.reload_from_disk();
+        }
         self.open_panel(hwnd, |dpi| Ok(ActivePanel::Stats(StatsPanel::new(dpi)?)))
     }
 
@@ -617,29 +873,48 @@ impl App {
         self.panel_return.set(Some(PanelAnchor::Clamped(rect)));
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         match build(dpi) {
-            Ok(panel) => *self.panel.borrow_mut() = Some(panel),
+            Ok(panel) => {
+                if let Ok(mut guard) = self.panel.try_borrow_mut() {
+                    *guard = Some(panel);
+                } else {
+                    self.panel_return.set(None);
+                    return Ok(());
+                }
+            }
             Err(error) => {
                 self.panel_return.set(None);
-                self.panel.borrow_mut().take();
+                let old = self
+                    .panel
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                drop(old);
                 return Err(error);
             }
         }
         if let Err(error) = self.draw_panel(hwnd, dpi) {
             self.panel_return.set(None);
-            self.panel.borrow_mut().take();
+            let old = self
+                .panel
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            drop(old);
             return Err(error);
         }
         self.show(hwnd)
     }
 
     fn draw_panel(&self, hwnd: HWND, dpi: u32) -> io::Result<()> {
-        let Ok(mut guard) = self.panel.try_borrow_mut() else {
-            return Ok(());
+        let panel_height = {
+            let Ok(guard) = self.panel.try_borrow() else {
+                return Ok(());
+            };
+            let Some(active) = guard.as_ref() else {
+                return Ok(());
+            };
+            active.logical_height()
         };
-        let Some(active) = guard.as_mut() else {
-            return Ok(());
-        };
-        let panel_height = active.logical_height();
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -655,7 +930,6 @@ impl App {
             return Ok(());
         };
 
-        active.set_dpi(dpi)?;
         if let PanelAnchor::Clamped(original) = anchor {
             let width = glass::scale(glass::WIDTH, dpi);
             let height = glass::scale(panel_height, dpi);
@@ -681,12 +955,29 @@ impl App {
                 })?;
             }
         }
+        if self.panel_return.get().is_none() {
+            return Ok(());
+        }
+        let today = self.today();
+        let days = self
+            .stats
+            .try_borrow()
+            .ok()
+            .map(|stats| stats.last_7_days(today));
+
+        let Ok(mut guard) = self.panel.try_borrow_mut() else {
+            return Ok(());
+        };
+        let Some(active) = guard.as_mut() else {
+            return Ok(());
+        };
+        active.set_dpi(dpi)?;
         match active {
             ActivePanel::Settings(panel) => panel.draw(hwnd)?,
             ActivePanel::Stats(panel) => {
-                let today = self.today();
-                let days = self.stats.borrow().last_7_days(today);
-                panel.draw(hwnd, today, &days)?;
+                if let Some(days) = days.as_ref() {
+                    panel.draw(hwnd, today, days)?;
+                }
             }
         }
         Ok(())
@@ -696,11 +987,13 @@ impl App {
         if save {
             let change = self
                 .panel
-                .borrow()
-                .as_ref()
-                .and_then(|active| match active {
-                    ActivePanel::Settings(p) => Some((p.draft, p.startup, p.initial_startup)),
-                    ActivePanel::Stats(_) => None,
+                .try_borrow()
+                .ok()
+                .and_then(|guard| {
+                    guard.as_ref().and_then(|active| match active {
+                        ActivePanel::Settings(p) => Some((p.draft, p.startup, p.initial_startup)),
+                        ActivePanel::Stats(_) => None,
+                    })
                 });
             if let Some((updated, startup, original_startup)) = change {
                 if let Err(error) = settings::save(updated, startup, original_startup) {
@@ -736,10 +1029,22 @@ impl App {
                     }
                     self.reminder.set(replacement);
                 }
+                let mut slack = self.slack.get();
+                if updated.supervise && !previous.supervise && self.reminder.get().rest_finished() {
+                    slack.start(self.today(), now);
+                } else if !updated.supervise && previous.supervise {
+                    slack.stop(self.today(), now);
+                }
+                self.slack.set(slack);
             }
         }
         if let Some(anchor) = self.panel_return.take() {
-            self.panel.borrow_mut().take();
+            let old = self
+                .panel
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            drop(old);
             unsafe { ReleaseCapture() };
             if let PanelAnchor::Clamped(rect) = anchor {
                 glass::ok(unsafe {
@@ -766,7 +1071,10 @@ impl App {
             }
             _ => {}
         }
-        if let Some(ActivePanel::Settings(panel)) = self.panel.borrow_mut().as_mut() {
+        let mut beep = false;
+        if let Ok(mut guard) = self.panel.try_borrow_mut()
+            && let Some(ActivePanel::Settings(panel)) = guard.as_mut()
+        {
             panel.select(control);
             match control {
                 SettingControl::Seconds => panel.draft.seconds = !panel.draft.seconds,
@@ -775,14 +1083,16 @@ impl App {
                     panel.draft.notify_style = NotifyStyle::Fullscreen;
                 }
                 SettingControl::Sound => panel.draft.sound = !panel.draft.sound,
+                SettingControl::Supervise => panel.draft.supervise = !panel.draft.supervise,
                 SettingControl::Startup => panel.startup = !panel.startup,
-                SettingControl::Preview => {
-                    unsafe { MessageBeep(MB_ICONINFORMATION) };
-                }
+                SettingControl::Preview => beep = true,
                 SettingControl::Less(slider) => panel.adjust(slider, -1),
                 SettingControl::More(slider) => panel.adjust(slider, 1),
                 _ => {}
             }
+        }
+        if beep {
+            unsafe { MessageBeep(MB_ICONINFORMATION) };
         }
         self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })
     }
@@ -798,22 +1108,24 @@ impl App {
             WM_NCMOUSEMOVE => {
                 let changed = self
                     .panel
-                    .borrow_mut()
-                    .as_mut()
-                    .is_some_and(ActivePanel::clear_hover);
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut guard| guard.as_mut().map(ActivePanel::clear_hover))
+                    .unwrap_or(false);
                 if changed {
                     self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })?;
                 }
                 return Ok(Some(0));
             }
-            WM_NCRBUTTONUP | WM_CONTEXTMENU => return Ok(Some(0)),
+            WM_RBUTTONDOWN | WM_NCRBUTTONUP | WM_CONTEXTMENU => return Ok(Some(0)),
             WM_ENTERSIZEMOVE => {
                 self.panel_return.set(Some(PanelAnchor::Moved));
                 let changed = self
                     .panel
-                    .borrow_mut()
-                    .as_mut()
-                    .is_some_and(ActivePanel::clear_hover);
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut guard| guard.as_mut().map(ActivePanel::clear_hover))
+                    .unwrap_or(false);
                 if changed {
                     self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })?;
                 }
@@ -821,7 +1133,16 @@ impl App {
             }
             _ => {}
         }
-        let is_stats = matches!(self.panel.borrow().as_ref(), Some(ActivePanel::Stats(_)));
+        let is_stats = match self.panel.try_borrow() {
+            Ok(guard) => matches!(guard.as_ref(), Some(ActivePanel::Stats(_))),
+            Err(_) => {
+                return Ok(match message {
+                    WM_NCHITTEST => Some(HTCLIENT as LRESULT),
+                    msg if is_panel_owned_input(msg) => Some(0),
+                    _ => None,
+                });
+            }
+        };
         if is_stats {
             return self.stats_panel_input(hwnd, message, wparam, lparam);
         }
@@ -829,11 +1150,13 @@ impl App {
             WM_NCHITTEST => {
                 let mut client = point_from(lparam);
                 unsafe { ScreenToClient(hwnd, &mut client) };
-                let hit = matches!(
-                    self.panel.borrow().as_ref(),
-                    Some(ActivePanel::Settings(panel))
-                        if panel.drag.is_some() || panel.control_at(client).is_some()
-                );
+                let hit = self.panel.try_borrow().ok().is_some_and(|guard| {
+                    matches!(
+                        guard.as_ref(),
+                        Some(ActivePanel::Settings(panel))
+                            if panel.drag.is_some() || panel.control_at(client).is_some()
+                    )
+                });
                 return Ok(Some(if hit { HTCLIENT } else { HTCAPTION } as LRESULT));
             }
             WM_CAPTURECHANGED => {
@@ -847,21 +1170,21 @@ impl App {
             WM_KEYDOWN if wparam as u16 == VK_ESCAPE => self.finish_panel(hwnd, false)?,
             WM_KEYDOWN if wparam as u16 == VK_RETURN => self.finish_panel(hwnd, true)?,
             WM_KEYDOWN if wparam as u16 == VK_SPACE => {
-                let selected = self
-                    .panel
-                    .borrow()
-                    .as_ref()
-                    .and_then(|active| match active {
+                let selected = self.panel.try_borrow().ok().and_then(|guard| {
+                    guard.as_ref().and_then(|active| match active {
                         ActivePanel::Settings(panel) => panel.selected(),
                         ActivePanel::Stats(_) => None,
-                    });
+                    })
+                });
                 if let Some(control) = selected {
                     self.panel_command(hwnd, control)?;
                 }
                 return Ok(Some(0));
             }
             WM_KEYDOWN => {
-                let mut guard = self.panel.borrow_mut();
+                let Ok(mut guard) = self.panel.try_borrow_mut() else {
+                    return Ok(Some(0));
+                };
                 let Some(ActivePanel::Settings(panel)) = guard.as_mut() else {
                     return Ok(Some(0));
                 };
@@ -872,10 +1195,12 @@ impl App {
                     return Ok(Some(0));
                 }
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let point = point_from(lparam);
                 let mut capture = false;
-                if let Some(ActivePanel::Settings(panel)) = self.panel.borrow_mut().as_mut() {
+                if let Ok(mut guard) = self.panel.try_borrow_mut()
+                    && let Some(ActivePanel::Settings(panel)) = guard.as_mut()
+                {
                     let slider = match panel.control_at(point) {
                         Some(SettingControl::Focus) => Some(Slider::Focus),
                         Some(SettingControl::Rest) => Some(Slider::Rest),
@@ -899,7 +1224,9 @@ impl App {
                 let mut dragging = false;
                 let mut hover_changed = false;
                 let mut control = None;
-                if let Some(ActivePanel::Settings(panel)) = self.panel.borrow_mut().as_mut() {
+                if let Ok(mut guard) = self.panel.try_borrow_mut()
+                    && let Some(ActivePanel::Settings(panel)) = guard.as_mut()
+                {
                     if let Some(slider) = panel.drag {
                         panel.slide(slider, point.x);
                         dragging = true;
@@ -930,7 +1257,14 @@ impl App {
     }
 
     fn open_stats_file(&self) {
-        match self.stats.borrow().ensure_file() {
+        if let Ok(mut stats) = self.stats.try_borrow_mut() {
+            let _ = stats.flush_now();
+        }
+        let ensured = match self.stats.try_borrow() {
+            Ok(stats) => stats.ensure_file(),
+            Err(_) => return,
+        };
+        match ensured {
             Ok(Some(path)) => {
                 if reveal_in_explorer(&path).is_err() {
                     show_error("无法在资源管理器中定位统计数据文件。");
@@ -946,7 +1280,12 @@ impl App {
             StatsAction::Close => self.finish_panel(hwnd, false),
             StatsAction::ResetToday => {
                 let today = self.today();
-                self.stats.borrow_mut().reset_day(today);
+                if let Ok(mut stats) = self.stats.try_borrow_mut() {
+                    stats.reset_day(today);
+                }
+                let mut slack = self.slack.get();
+                slack.reset(today, awake_ms());
+                self.slack.set(slack);
                 self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })
             }
             StatsAction::OpenData => {
@@ -968,11 +1307,13 @@ impl App {
             WM_NCHITTEST => {
                 let mut client = point_from(lparam);
                 unsafe { ScreenToClient(hwnd, &mut client) };
-                let hit = matches!(
-                    self.panel.borrow().as_ref(),
-                    Some(ActivePanel::Stats(panel))
-                        if panel.confirm_reset || panel.control_at(client).is_some()
-                );
+                let hit = self.panel.try_borrow().ok().is_some_and(|guard| {
+                    matches!(
+                        guard.as_ref(),
+                        Some(ActivePanel::Stats(panel))
+                            if panel.confirm_reset || panel.control_at(client).is_some()
+                    )
+                });
                 Ok(Some(if hit { HTCLIENT } else { HTCAPTION } as LRESULT))
             }
             WM_SETCURSOR if lparam as u16 == HTCLIENT as u16 => {
@@ -981,25 +1322,27 @@ impl App {
                     GetCursorPos(&mut pt);
                     ScreenToClient(hwnd, &mut pt);
                 }
-                let hit = self
-                    .panel
-                    .borrow()
-                    .as_ref()
-                    .and_then(|active| match active {
-                        ActivePanel::Stats(panel) => panel.control_at(pt),
-                        ActivePanel::Settings(_) => None,
-                    })
-                    .is_some();
+                let hit = self.panel.try_borrow().ok().is_some_and(|guard| {
+                    guard
+                        .as_ref()
+                        .and_then(|active| match active {
+                            ActivePanel::Stats(panel) => panel.control_at(pt),
+                            ActivePanel::Settings(_) => None,
+                        })
+                        .is_some()
+                });
                 unsafe { SetCursor(if hit { self.hand } else { self.arrow }) };
                 Ok(Some(1))
             }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => Ok(Some(0)),
             WM_KEYDOWN => {
-                let outcome =
-                    if let Some(ActivePanel::Stats(panel)) = self.panel.borrow_mut().as_mut() {
-                        panel.handle_key(wparam as u16)
-                    } else {
-                        KeyOutcome::Ignored
-                    };
+                let outcome = if let Ok(mut guard) = self.panel.try_borrow_mut()
+                    && let Some(ActivePanel::Stats(panel)) = guard.as_mut()
+                {
+                    panel.handle_key(wparam as u16)
+                } else {
+                    KeyOutcome::Ignored
+                };
                 match outcome {
                     KeyOutcome::Action(action) => self.apply_stats_action(hwnd, action)?,
                     KeyOutcome::Redraw => {
@@ -1011,12 +1354,13 @@ impl App {
             }
             WM_MOUSEMOVE => {
                 let point = point_from(lparam);
-                let changed =
-                    if let Some(ActivePanel::Stats(panel)) = self.panel.borrow_mut().as_mut() {
-                        panel.set_hover(point)
-                    } else {
-                        false
-                    };
+                let changed = if let Ok(mut guard) = self.panel.try_borrow_mut()
+                    && let Some(ActivePanel::Stats(panel)) = guard.as_mut()
+                {
+                    panel.set_hover(point)
+                } else {
+                    false
+                };
                 if changed {
                     self.draw_panel(hwnd, unsafe { GetDpiForWindow(hwnd) })?;
                 }
@@ -1024,20 +1368,21 @@ impl App {
             }
             WM_LBUTTONUP => {
                 let point = point_from(lparam);
-                let action =
-                    if let Some(ActivePanel::Stats(panel)) = self.panel.borrow_mut().as_mut() {
-                        match panel.control_at(point) {
-                            Some(control) => panel.handle_click(control),
-                            None if panel.confirm_reset && !panel.contains_confirm_card(point) => {
-                                panel.confirm_reset = false;
-                                panel.hovered_control = None;
-                                StatsAction::None
-                            }
-                            None => StatsAction::None,
+                let action = if let Ok(mut guard) = self.panel.try_borrow_mut()
+                    && let Some(ActivePanel::Stats(panel)) = guard.as_mut()
+                {
+                    match panel.control_at(point) {
+                        Some(control) => panel.handle_click(control),
+                        None if panel.confirm_reset && !panel.contains_confirm_card(point) => {
+                            panel.confirm_reset = false;
+                            panel.hovered_control = None;
+                            StatsAction::None
                         }
-                    } else {
-                        StatsAction::None
-                    };
+                        None => StatsAction::None,
+                    }
+                } else {
+                    StatsAction::None
+                };
                 self.apply_stats_action(hwnd, action)?;
                 Ok(Some(0))
             }
@@ -1059,7 +1404,7 @@ impl App {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = TRAY_EVENT;
         data.hIcon = self.icon;
-        copy_string(&mut data.szTip, "LoopExit · 桌面时钟");
+        copy_string(&mut data.szTip, TRAY_TIP);
         let mut added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 };
         if added {
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -1073,7 +1418,12 @@ impl App {
     }
 
     fn dismiss_alert(&self) {
-        self.alert.borrow_mut().take();
+        let old = self
+            .alert
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        drop(old);
     }
 
     fn notify(&self, hwnd: HWND, reminder: Reminder) {
@@ -1098,7 +1448,12 @@ impl App {
         self.dismiss_alert();
         match AlertWindow::show(self.instance, hwnd, monitor, spec, self.arrow, self.hand) {
             Ok(window) => {
-                *self.alert.borrow_mut() = Some(window);
+                let old = self
+                    .alert
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut guard| guard.replace(window));
+                drop(old);
             }
             Err(_) if !visible(hwnd) => {
                 if unsafe { IsIconic(hwnd) != 0 } {
@@ -1115,6 +1470,12 @@ impl App {
         self.ready.set(false);
         self.hide_hold.set(None);
         self.dismiss_alert();
+        if let Ok(mut stats) = self.stats.try_borrow_mut()
+            && stats.is_dirty()
+            && stats.flush_now().is_err()
+        {
+            stats.write_pending_backup();
+        }
         unsafe {
             KillTimer(hwnd, TIMER);
             if self.tray_added.replace(false) {
@@ -1125,7 +1486,9 @@ impl App {
     }
 
     fn show(&self, hwnd: HWND) -> io::Result<()> {
-        self.clock.borrow_mut().reset();
+        if let Ok(mut clock) = self.clock.try_borrow_mut() {
+            clock.reset();
+        }
         if unsafe { IsIconic(hwnd) != 0 } {
             self.restore_if_minimized(hwnd);
             self.refresh(hwnd, true)?;
@@ -1205,7 +1568,9 @@ impl App {
                 {
                     let today = self.today();
                     if command == EXTEND {
-                        self.stats.borrow_mut().record_overclock_start(today);
+                        if let Ok(mut stats) = self.stats.try_borrow_mut() {
+                            stats.record_overclock_start(today);
+                        }
                     } else if command == SWITCH_SESSION {
                         if timer.session == Session::Focus
                             && timer.phase != Phase::Idle
@@ -1217,22 +1582,31 @@ impl App {
                             if elapsed_min > 0 {
                                 let prior_sat_min =
                                     timer.sat_seconds.saturating_sub(timer.seconds) / 60;
-                                self.stats.borrow_mut().record_focus_early_end(
-                                    today,
-                                    elapsed_min,
-                                    timer.overclock,
-                                    prior_sat_min.saturating_add(elapsed_min),
-                                );
+                                if let Ok(mut stats) = self.stats.try_borrow_mut() {
+                                    stats.record_focus_early_end(
+                                        today,
+                                        elapsed_min,
+                                        timer.overclock,
+                                        prior_sat_min.saturating_add(elapsed_min),
+                                    );
+                                }
                             }
                         } else if timer.session == Session::Rest && !timer.rest_finished() {
                             let elapsed_ms =
                                 timer.duration_ms().saturating_sub(timer.remaining_ms(now));
-                            self.stats
-                                .borrow_mut()
-                                .record_rest_complete(today, stats::rounded_minutes(elapsed_ms));
+                            if let Ok(mut stats) = self.stats.try_borrow_mut() {
+                                stats.record_rest_complete(today, stats::rounded_minutes(elapsed_ms));
+                            }
                         }
                     }
                     self.reminder.set(next);
+                    let mut slack = self.slack.get();
+                    if next.rest_finished() && self.settings.get().supervise {
+                        slack.start(today, now);
+                    } else {
+                        slack.stop(today, now);
+                    }
+                    self.slack.set(slack);
                     self.dismiss_alert();
                 }
             }
@@ -1326,6 +1700,16 @@ impl App {
         match message {
             WM_DESTROY => self.destroy(hwnd),
             _ if !self.ready.get() => return Ok(None),
+            WM_ACTIVATE if (wparam as u16) != WA_INACTIVE as u16 => {
+                let reloaded = self
+                    .stats
+                    .try_borrow_mut()
+                    .is_ok_and(|mut stats| stats.reload_from_disk());
+                if reloaded {
+                    self.refresh(hwnd, true)?;
+                }
+                return Ok(None);
+            }
             WM_SIZE if wparam as u32 == SIZE_MINIMIZED => {
                 self.minimized.set(true);
                 self.cancel_hide_hold(hwnd, true)?;
@@ -1333,20 +1717,36 @@ impl App {
             }
             WM_SIZE if matches!(wparam as u32, SIZE_RESTORED | SIZE_MAXIMIZED) => {
                 if self.minimized.replace(false) {
-                    self.clock.borrow_mut().reset();
+                    if let Ok(mut clock) = self.clock.try_borrow_mut() {
+                        clock.reset();
+                    }
                     self.refresh(hwnd, true)?;
                 }
             }
             WM_TIMER if wparam == TIMER => self.refresh(hwnd, false)?,
+            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+                self.in_modal_loop.set(true);
+                self.refresh(hwnd, false)?;
+                return Ok(None);
+            }
+            WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
+                self.in_modal_loop.set(false);
+                self.refresh(hwnd, false)?;
+                return Ok(None);
+            }
             WM_TIMECHANGE => {
-                self.clock.borrow_mut().reset();
+                if let Ok(mut clock) = self.clock.try_borrow_mut() {
+                    clock.reset();
+                }
                 self.refresh(hwnd, false)?;
             }
             DPI_REFRESH => self.refresh(hwnd, false)?,
             WM_POWERBROADCAST
                 if matches!(wparam as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) =>
             {
-                self.clock.borrow_mut().reset();
+                if let Ok(mut clock) = self.clock.try_borrow_mut() {
+                    clock.reset();
+                }
                 self.refresh(hwnd, false)?;
                 return Ok(Some(1));
             }
@@ -1403,19 +1803,28 @@ impl App {
                     }
                     let dpi = unsafe { GetDpiForWindow(hwnd) };
                     let face = self.face();
-                    let flips =
-                        self.clock
-                            .borrow_mut()
-                            .sample(face.local, face.seconds, Instant::now());
-                    let mut full = self.full_clock.borrow_mut();
-                    if let Some(full) = prepare_full(hwnd, &mut full, client, dpi, face.seconds)? {
+                    let now = awake_ms();
+                    let mut slack = self.slack.get();
+                    slack.sync_date(Date::from_systemtime(face.local), now);
+                    self.slack.set(slack);
+                    let flips = self
+                        .clock
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut clock| clock.sample(face.local, face.seconds, Instant::now()));
+                    if let Some(flips) = flips
+                        && let Ok(mut full) = self.full_clock.try_borrow_mut()
+                        && let Some(full) = prepare_full(hwnd, &mut full, client, dpi, face.seconds)?
+                    {
                         full.draw(
                             dc,
                             client,
                             paint.rcPaint,
                             flips,
                             self.reminder.get(),
-                            awake_ms(),
+                            now,
+                            self.settings.get().focus,
+                            slack.current_ms(now),
                         )?;
                     }
                     Ok(())
@@ -1423,7 +1832,9 @@ impl App {
                 unsafe { EndPaint(hwnd, &paint) };
                 result?;
             }
-            WM_LBUTTONDBLCLK if self.fullscreen.get().is_some() => {
+            WM_LBUTTONDBLCLK
+                if self.fullscreen.get().is_some() && self.panel_return.get().is_none() =>
+            {
                 let mut client = RECT::default();
                 glass::ok(unsafe { GetClientRect(hwnd, &mut client) })?;
                 if flip::is_blank(
@@ -1432,6 +1843,7 @@ impl App {
                     point_from(lparam),
                     unsafe { GetDpiForWindow(hwnd) },
                 ) {
+                    self.ignore_lbuttonup.set(true);
                     self.fullscreen(hwnd)?;
                 }
             }
@@ -1454,7 +1866,10 @@ impl App {
                 unsafe { SetCursor(self.hand) };
                 return Ok(Some(1));
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if self.fullscreen.get().is_none() => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK
+                if self.fullscreen.get().is_none() && self.panel_return.get().is_none() =>
+            {
+                self.ignore_lbuttonup.set(false);
                 let point = point_from(lparam);
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
                 if matches!(
@@ -1466,7 +1881,9 @@ impl App {
                     self.refresh(hwnd, false)?;
                 }
             }
-            WM_MOUSEMOVE if self.hide_hold.get().is_some() => {
+            WM_MOUSEMOVE
+                if self.hide_hold.get().is_some() && self.panel_return.get().is_none() =>
+            {
                 let point = point_from(lparam);
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
                 if !matches!(
@@ -1486,7 +1903,12 @@ impl App {
                 self.cancel_hide_hold(hwnd, true)?;
                 return Ok(None);
             }
-            WM_LBUTTONUP if self.fullscreen.get().is_none() => {
+            WM_LBUTTONUP
+                if self.fullscreen.get().is_none() && self.panel_return.get().is_none() =>
+            {
+                if self.ignore_lbuttonup.replace(false) {
+                    return Ok(Some(0));
+                }
                 let point = point_from(lparam);
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
                 let control = glass::control_at(point.x, point.y, dpi, self.reminder.get());
@@ -1515,17 +1937,21 @@ impl App {
                     None => {}
                 }
             }
-            WM_KEYDOWN if lparam & (1 << 30) == 0 => match wparam as u16 {
-                VK_SPACE => self.command(hwnd, START_OR_PAUSE)?,
-                VK_ESCAPE if self.fullscreen.get().is_some() => self.command(hwnd, FULLSCREEN)?,
-                VK_ESCAPE => self.command(hwnd, VISIBILITY)?,
-                VK_F11 => self.command(hwnd, FULLSCREEN)?,
-                0x52 => self.command(hwnd, RESTART)?,
-                0x50 => self.command(hwnd, PIN)?,
-                VK_F10 => self.show_menu(hwnd, widget_menu_anchor(hwnd))?,
-                _ => return Ok(None),
-            },
-            WM_CONTEXTMENU => {
+            WM_KEYDOWN if lparam & (1 << 30) == 0 && self.panel_return.get().is_none() => {
+                match wparam as u16 {
+                    VK_SPACE => self.command(hwnd, START_OR_PAUSE)?,
+                    VK_ESCAPE if self.fullscreen.get().is_some() => {
+                        self.command(hwnd, FULLSCREEN)?
+                    }
+                    VK_ESCAPE => self.command(hwnd, VISIBILITY)?,
+                    VK_F11 => self.command(hwnd, FULLSCREEN)?,
+                    0x52 => self.command(hwnd, RESTART)?,
+                    0x50 => self.command(hwnd, PIN)?,
+                    VK_F10 => self.show_menu(hwnd, widget_menu_anchor(hwnd))?,
+                    _ => return Ok(None),
+                }
+            }
+            WM_CONTEXTMENU if self.panel_return.get().is_none() => {
                 let mut point = point_from(lparam);
                 if point.x == -1 && point.y == -1 {
                     point = widget_menu_anchor(hwnd);
@@ -1552,6 +1978,9 @@ impl App {
                 if !self.add_tray(hwnd) && !visible(hwnd) {
                     self.show(hwnd)?;
                 }
+            }
+            _ if message == self.activate_instance => {
+                self.show(hwnd)?;
             }
             _ => return Ok(None),
         }
@@ -1842,5 +2271,194 @@ mod tests {
 
         let rest = Reminder::new(settings.rest, Session::Rest, 0);
         assert!(apply_timer_command(rest, false, EXTEND, settings, 10_000).is_none());
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_acquire_until_dropped() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name: Vec<u16> = format!(
+            "Local\\LoopExit.Clock.Test.{}.{}",
+            std::process::id(),
+            nonce
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+
+        let first = SingleInstance::acquire(name.as_ptr()).unwrap();
+        assert!(first.is_some());
+        let second = SingleInstance::acquire(name.as_ptr()).unwrap();
+        assert!(second.is_none());
+
+        drop(first);
+        let third = SingleInstance::acquire(name.as_ptr()).unwrap();
+        assert!(third.is_some());
+    }
+
+    #[test]
+    fn slack_tracker_accumulates_resets_and_rolls_over_by_day() {
+        let day1 = Date {
+            year: 2026,
+            month: 12,
+            day: 14,
+        };
+        let day2 = Date {
+            year: 2026,
+            month: 12,
+            day: 15,
+        };
+        let mut tracker = SlackTracker::new(day1);
+        assert_eq!(tracker.current_ms(1_000), None);
+        assert_eq!(tracker.today_total_ms(1_000), 0);
+
+        tracker.start(day1, 10_000);
+        assert_eq!(tracker.current_ms(15_500), Some(5_500));
+        assert_eq!(tracker.today_total_ms(15_500), 5_500);
+
+        tracker.stop(day1, 20_000);
+        assert_eq!(tracker.current_ms(25_000), None);
+        assert_eq!(tracker.today_total_ms(25_000), 10_000);
+
+        tracker.start(day1, 30_000);
+        assert_eq!(tracker.current_ms(34_000), Some(4_000));
+        assert_eq!(tracker.today_total_ms(34_000), 14_000);
+
+        // Day rollover clears accumulated time and resets active start to rollover instant.
+        tracker.sync_date(day2, 40_000);
+        assert_eq!(tracker.current_ms(42_500), Some(2_500));
+        assert_eq!(tracker.today_total_ms(42_500), 2_500);
+
+        tracker.reset(day2, 50_000);
+        assert_eq!(tracker.current_ms(51_000), Some(1_000));
+        assert_eq!(tracker.today_total_ms(51_000), 1_000);
+    }
+
+    #[test]
+    fn countdown_tick_ms_ticks_for_slacking_even_when_due() {
+        let mut rest = Reminder::new(60, Session::Rest, 0);
+        assert!(rest.update(60_000));
+        assert_eq!(countdown_tick_ms(rest, None, 60_000), None);
+        assert_eq!(countdown_tick_ms(rest, Some(0), 60_000), Some(1000));
+        assert_eq!(countdown_tick_ms(rest, Some(1_250), 61_250), Some(750));
+    }
+
+    fn test_app() -> App {
+        let settings = Settings::default();
+        let unused_stats = std::env::temp_dir().join("loopexit_app_unit_test_nonexistent.csv");
+        App {
+            reminder: Cell::new(Reminder::idle(settings.focus, Session::Focus)),
+            settings: Cell::new(settings),
+            fullscreen: Cell::new(None),
+            panel: RefCell::new(None),
+            panel_return: Cell::new(None),
+            full_clock: RefCell::new(None),
+            glass: RefCell::new(None),
+            clock: RefCell::new(FlipTracker::new()),
+            alert: RefCell::new(None),
+            stats: RefCell::new(StatsStore::load_from(unused_stats)),
+            slack: Cell::new(SlackTracker::new(Date {
+                year: 2026,
+                month: 12,
+                day: 14,
+            })),
+            instance: null_mut(),
+            icon: null_mut(),
+            arrow: null_mut(),
+            hand: null_mut(),
+            taskbar_created: 0,
+            activate_instance: 0,
+            tray_added: Cell::new(false),
+            pinned: Cell::new(true),
+            minimized: Cell::new(false),
+            timer_suppressed: Cell::new(false),
+            in_modal_loop: Cell::new(false),
+            hide_hold: Cell::new(None),
+            ignore_lbuttonup: Cell::new(false),
+            ready: Cell::new(true),
+            error: Cell::new(None),
+        }
+    }
+
+    #[test]
+    fn is_panel_owned_input_covers_pointer_and_keyboard_only() {
+        for msg in [
+            WM_LBUTTONDOWN,
+            WM_LBUTTONDBLCLK,
+            WM_LBUTTONUP,
+            WM_MOUSEMOVE,
+            WM_RBUTTONDOWN,
+            WM_KEYDOWN,
+        ] {
+            assert!(is_panel_owned_input(msg), "expected msg {msg} to be owned");
+        }
+        for msg in [
+            WM_WINDOWPOSCHANGING,
+            WM_WINDOWPOSCHANGED,
+            WM_TIMER,
+            WM_DESTROY,
+        ] {
+            assert!(
+                !is_panel_owned_input(msg),
+                "expected msg {msg} to pass through"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_input_handles_reentrant_borrow_without_panicking() {
+        let app = test_app();
+        app.panel_return.set(Some(PanelAnchor::Moved));
+        *app.panel.borrow_mut() = Some(ActivePanel::Stats(StatsPanel::new(96).unwrap()));
+
+        let _held = app.panel.borrow_mut();
+        assert_eq!(
+            app.panel_input(null_mut(), WM_WINDOWPOSCHANGED, 0, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            app.panel_input(null_mut(), WM_NCHITTEST, 0, 0).unwrap(),
+            Some(HTCLIENT as LRESULT)
+        );
+        assert_eq!(
+            app.panel_input(null_mut(), WM_LBUTTONDBLCLK, 0, 0).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            app.panel_input(null_mut(), WM_LBUTTONUP, 0, 0).unwrap(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn panel_double_click_never_arms_main_hide_hold() {
+        let close_lparam = (40isize << 16) | 370isize;
+
+        let app = test_app();
+        app.panel_return.set(Some(PanelAnchor::Moved));
+        *app.panel.borrow_mut() = Some(ActivePanel::Stats(StatsPanel::new(96).unwrap()));
+        for msg in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONDOWN] {
+            assert_eq!(
+                app.handle(null_mut(), msg, 0, close_lparam).unwrap(),
+                Some(0)
+            );
+            assert!(app.hide_hold.get().is_none());
+        }
+
+        let app = test_app();
+        app.panel_return.set(Some(PanelAnchor::Moved));
+        *app.panel.borrow_mut() = Some(ActivePanel::Settings(
+            Panel::new(96, Settings::default(), false).unwrap(),
+        ));
+        for msg in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONDOWN] {
+            assert_eq!(
+                app.handle(null_mut(), msg, 0, close_lparam).unwrap(),
+                Some(0)
+            );
+            assert!(app.hide_hold.get().is_none());
+        }
     }
 }

@@ -12,7 +12,7 @@ use crate::glass::{Box2, Font, Layer, MINT, MUTED, Text, WHITE, mix, scale};
 use crate::reminder::MAX_SECONDS;
 use crate::settings::{NotifyStyle, Settings};
 
-pub const HEIGHT: i32 = 604;
+pub const HEIGHT: i32 = 660;
 const OFF: u32 = 0x3c5068;
 const BUTTON: u32 = 0x30435c;
 const INK: u32 = 0x13302e;
@@ -21,7 +21,7 @@ const SLIDER_WIDTH: i32 = 272;
 const SECONDS_PER_MINUTE: u32 = 60;
 const MAX_MINUTES: u32 = MAX_SECONDS / SECONDS_PER_MINUTE;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Seconds,
     Focus,
@@ -31,6 +31,7 @@ pub enum Control {
     NotifyFullscreen,
     Sound,
     Preview,
+    Supervise,
     Startup,
     Save,
     Cancel,
@@ -39,7 +40,7 @@ pub enum Control {
     More(Slider),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slider {
     Focus,
     Rest,
@@ -57,16 +58,17 @@ impl Slider {
 }
 
 const CLOSE: Box2 = Box2::new(359, 25, 31, 31);
-const SAVE: Box2 = Box2::new(284, 542, 105, 34);
-const CANCEL: Box2 = Box2::new(191, 542, 83, 34);
+const SAVE: Box2 = Box2::new(284, 598, 105, 34);
+const CANCEL: Box2 = Box2::new(191, 598, 83, 34);
 const NOTIFY_POPUP: Box2 = Box2::new(196, 372, 92, 28);
 const NOTIFY_FULLSCREEN: Box2 = Box2::new(294, 372, 93, 28);
 const PREVIEW: Box2 = Box2::new(98, 434, 55, 25);
 const SECONDS: Box2 = Box2::new(342, 82, 45, 25);
 const SOUND: Box2 = Box2::new(342, 434, 45, 25);
-const STARTUP: Box2 = Box2::new(342, 490, 45, 25);
+const SUPERVISE: Box2 = Box2::new(342, 490, 45, 25);
+const STARTUP: Box2 = Box2::new(342, 546, 45, 25);
 
-const ORDER: [Control; 11] = [
+const ORDER: [Control; 12] = [
     Control::Seconds,
     Control::Focus,
     Control::Rest,
@@ -75,6 +77,7 @@ const ORDER: [Control; 11] = [
     Control::NotifyFullscreen,
     Control::Sound,
     Control::Preview,
+    Control::Supervise,
     Control::Startup,
     Control::Cancel,
     Control::Save,
@@ -130,7 +133,8 @@ impl Panel {
             (PREVIEW, Control::Preview),
             (Box2::new(33, 78, 354, 38), Control::Seconds),
             (Box2::new(169, 429, 218, 37), Control::Sound),
-            (Box2::new(33, 485, 354, 35), Control::Startup),
+            (Box2::new(33, 485, 354, 44), Control::Supervise),
+            (Box2::new(33, 541, 354, 35), Control::Startup),
         ]
         .into_iter()
         .chain(
@@ -247,7 +251,7 @@ impl Panel {
     pub fn draw(&mut self, hwnd: HWND) -> io::Result<()> {
         self.layer.reset();
         self.layer.paint_box(Box2::new(32, 67, 358, 1), OFF);
-        self.layer.paint_box(Box2::new(32, 528, 358, 1), OFF);
+        self.layer.paint_box(Box2::new(32, 584, 358, 1), OFF);
         let close_fill = if self.hover_close {
             mix(BUTTON, WHITE, 0.14)
         } else {
@@ -264,17 +268,12 @@ impl Panel {
             .paint_box(NOTIFY_FULLSCREEN, if popup_active { BUTTON } else { MINT });
 
         let toggles = [
-            (
-                Control::Seconds,
-                SECONDS,
-                self.draft.seconds,
-                "显示秒钟",
-                32,
-            ),
-            (Control::Sound, SOUND, self.draft.sound, "提示音", 32),
-            (Control::Startup, STARTUP, self.startup, "开机自启动", 32),
+            (SECONDS, self.draft.seconds, "显示秒钟", 32),
+            (SOUND, self.draft.sound, "提示音", 32),
+            (SUPERVISE, self.draft.supervise, "监督模式", 32),
+            (STARTUP, self.startup, "开机自启动", 32),
         ];
-        for (_, bounds, on, _, _) in toggles {
+        for (bounds, on, _, _) in toggles {
             self.layer.paint_box(bounds, if on { MINT } else { OFF });
             self.layer.paint_box(
                 Box2::new(bounds.x + if on { 22 } else { 4 }, bounds.y + 3, 19, 19),
@@ -283,16 +282,11 @@ impl Panel {
         }
 
         let sliders = [
-            (Control::Focus, Slider::Focus, "专注时间", self.draft.focus),
-            (Control::Rest, Slider::Rest, "休息时间", self.draft.rest),
-            (
-                Control::Extend,
-                Slider::Extend,
-                "再专注时间",
-                self.draft.extend,
-            ),
+            (Slider::Focus, "专注时间", self.draft.focus),
+            (Slider::Rest, "休息时间", self.draft.rest),
+            (Slider::Extend, "再专注时间", self.draft.extend),
         ];
-        for (_, slider, _, seconds) in sliders {
+        for (slider, _, seconds) in sliders {
             let y = slider.y() + 40;
             let minutes = seconds / SECONDS_PER_MINUTE;
             let fill = (SLIDER_WIDTH as u32 * (minutes - 1) / (MAX_MINUTES - 1)) as i32;
@@ -317,16 +311,8 @@ impl Panel {
             &Text::from("关闭后只显示小时和分钟"),
             MUTED,
         )?;
-        let notify_tint = if matches!(
-            self.selected(),
-            Some(Control::NotifyPopup | Control::NotifyFullscreen)
-        ) {
-            MINT
-        } else {
-            WHITE
-        };
         self.layer
-            .text(&self.label, 32, 376, &Text::from("通知样式"), notify_tint)?;
+            .text(&self.label, 32, 376, &Text::from("通知样式"), WHITE)?;
         self.layer.text(
             &self.small,
             32,
@@ -341,27 +327,24 @@ impl Panel {
             &Text::from("专注到期或休息结束时播放"),
             MUTED,
         )?;
-        for (control, bounds, _, title, x) in toggles {
-            let tint = if self.selected() == Some(control) {
-                MINT
-            } else {
-                WHITE
-            };
+        self.layer.text(
+            &self.small,
+            32,
+            517,
+            &Text::from("休息结束后开始正计时，仅记录今日摸鱼时间"),
+            MUTED,
+        )?;
+        for (bounds, _, title, x) in toggles {
             self.layer
-                .text(&self.label, x, bounds.y - 2, &Text::from(title), tint)?;
+                .text(&self.label, x, bounds.y - 2, &Text::from(title), WHITE)?;
         }
-        for (control, slider, name, seconds) in sliders {
+        for (slider, name, seconds) in sliders {
             let y = slider.y();
-            let tint = if self.selected() == Some(control) {
-                MINT
-            } else {
-                WHITE
-            };
             let duration = Text::format(format_args!("{} 分钟", seconds / SECONDS_PER_MINUTE));
             self.layer.aligned_text(
                 Box2::new(32, y, 160, 23),
                 &Text::from(name),
-                tint,
+                WHITE,
                 DT_LEFT,
                 &self.label,
             )?;
@@ -387,35 +370,24 @@ impl Panel {
                 &self.label,
             )?;
         }
-        for (control, bounds, title, tint) in [
-            (Control::Close, CLOSE, "×", WHITE),
-            (Control::Save, SAVE, "保存", INK),
-            (Control::Cancel, CANCEL, "取消", WHITE),
-            (Control::Preview, PREVIEW, "试听", WHITE),
+        for (bounds, title, tint) in [
+            (CLOSE, "×", WHITE),
+            (SAVE, "保存", INK),
+            (CANCEL, "取消", WHITE),
+            (PREVIEW, "试听", WHITE),
             (
-                Control::NotifyPopup,
                 NOTIFY_POPUP,
                 "右下角弹窗",
                 if popup_active { INK } else { WHITE },
             ),
             (
-                Control::NotifyFullscreen,
                 NOTIFY_FULLSCREEN,
                 "全屏提醒",
                 if popup_active { WHITE } else { INK },
             ),
         ] {
-            let caption = if self.selected() == Some(control)
-                && control != Control::Save
-                && !((control == Control::NotifyPopup && popup_active)
-                    || (control == Control::NotifyFullscreen && !popup_active))
-            {
-                MINT
-            } else {
-                tint
-            };
             self.layer
-                .aligned_text(bounds, &Text::from(title), caption, DT_CENTER, &self.small)?;
+                .aligned_text(bounds, &Text::from(title), tint, DT_CENTER, &self.small)?;
         }
         self.layer.present(hwnd)
     }
@@ -457,4 +429,31 @@ fn close_button_hover_tracks_enter_leave_and_ignores_slider_drag() {
     panel.drag = Some(Slider::Focus);
     assert!(!panel.set_hover(POINT { x: 370, y: 40 }));
     assert!(!panel.hover_close);
+}
+
+#[cfg(test)]
+#[test]
+fn supervise_and_startup_controls_hit_without_overlapping() {
+    let panel = Panel::new(96, Settings::default(), false).unwrap();
+    assert_eq!(
+        panel.control_at(POINT { x: 100, y: 500 }),
+        Some(Control::Supervise)
+    );
+    assert_eq!(
+        panel.control_at(POINT { x: 100, y: 555 }),
+        Some(Control::Startup)
+    );
+    assert_eq!(
+        panel.control_at(POINT { x: 220, y: 610 }),
+        Some(Control::Cancel)
+    );
+    assert_eq!(
+        panel.control_at(POINT { x: 330, y: 610 }),
+        Some(Control::Save)
+    );
+    const {
+        assert!(SUPERVISE.y + SUPERVISE.height < STARTUP.y);
+        assert!(STARTUP.y + STARTUP.height < CANCEL.y);
+        assert!(SAVE.y + SAVE.height < HEIGHT);
+    }
 }

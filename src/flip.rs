@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Gdi::*;
 
-use crate::glass::{Dib, Font, Selected, draw_supersampled_text, ok, scale};
+use crate::glass::{Dib, Font, Selected, draw_supersampled_text_with_mask, ok, scale};
 use crate::reminder::{Phase, Reminder, Session};
 
 const WHITE: u32 = 0xf1f8ff;
@@ -100,14 +100,27 @@ impl FlipTracker {
 
     pub fn needs_vsync(&self, local: SYSTEMTIME, seconds: bool) -> bool {
         let count = if seconds { 3 } else { 2 };
+        let current = [
+            u32::from(local.wHour),
+            u32::from(local.wMinute),
+            u32::from(local.wSecond),
+        ];
+        let pending_change = self
+            .values
+            .is_some_and(|prev| prev[..count] != current[..count]);
         let animating = self.flips[..count]
             .iter()
             .any(|(_, _, started)| started.is_some());
         let about_to_flip = local.wMilliseconds >= 975 && (seconds || local.wSecond == 59);
-        animating || about_to_flip
+        pending_change || animating || about_to_flip
     }
 
-    pub fn next_delay(&self, local: SYSTEMTIME, seconds: bool) -> u32 {
+    pub fn next_delay(
+        &self,
+        local: SYSTEMTIME,
+        seconds: bool,
+        countdown_tick_ms: Option<u32>,
+    ) -> u32 {
         let count = if seconds { 3 } else { 2 };
         if self.flips[..count]
             .iter()
@@ -115,12 +128,16 @@ impl FlipTracker {
         {
             return 32;
         }
-        let to_next_sec = 1000 - u32::from(local.wMilliseconds);
-        if seconds || local.wSecond == 59 {
-            to_next_sec.saturating_sub(20).max(10)
+        let clock_delay = if seconds || local.wSecond == 59 {
+            (1000 - u32::from(local.wMilliseconds))
+                .saturating_sub(20)
+                .max(10)
         } else {
-            to_next_sec
-        }
+            let ms_until_minute_boundary =
+                (60 - u32::from(local.wSecond)) * 1000 - u32::from(local.wMilliseconds);
+            ms_until_minute_boundary.saturating_sub(20).max(10)
+        };
+        countdown_tick_ms.map_or(clock_delay, |tick| clock_delay.min(tick))
     }
 }
 
@@ -165,6 +182,7 @@ impl RowAccum {
         }
     }
 
+    #[cfg(test)]
     fn clear(&mut self) {
         self.r.fill(0);
         self.g.fill(0);
@@ -214,6 +232,26 @@ impl CardDeck {
         }
     }
 
+    pub(crate) fn card_count(&self) -> usize {
+        self.cards.len()
+    }
+
+    pub(crate) fn card_rect(&self, index: usize) -> RECT {
+        self.cards[index].rect
+    }
+
+    pub(crate) fn draw_card_at(
+        &mut self,
+        index: usize,
+        dst: &mut [u32],
+        dst_stride: usize,
+        digits: &Digits,
+        flip: CardFlip,
+    ) -> io::Result<()> {
+        let rect = self.cards[index].rect;
+        self.draw_card(index, dst, dst_stride, rect.left, rect.top, digits, flip)
+    }
+
     pub(crate) fn draw_into(
         &mut self,
         dst: &mut [u32],
@@ -221,17 +259,8 @@ impl CardDeck {
         digits: &Digits,
         flips: [CardFlip; 3],
     ) -> io::Result<()> {
-        for index in 0..self.cards.len() {
-            let rect = self.cards[index].rect;
-            self.draw_card(
-                index,
-                dst,
-                dst_stride,
-                rect.left,
-                rect.top,
-                digits,
-                flips[index],
-            )?;
+        for (index, &flip) in flips.iter().enumerate().take(self.cards.len()) {
+            self.draw_card_at(index, dst, dst_stride, digits, flip)?;
         }
         Ok(())
     }
@@ -775,14 +804,28 @@ fn compose_card(
     let w = width as usize;
     let mid = height / 2;
     let settled = progress >= 1.0;
+    let corner_rows = (theme.corner_radius.ceil() as i32 + 1).min(height / 2);
+    let corner_cols = (theme.corner_radius.ceil() as usize + 1).min(w / 2);
 
     for y in 0..height {
         let src_row = y as usize * w;
         let dst_row = (oy + y) as usize * dst_stride + ox as usize;
         let src = if settled || y < mid { current } else { before };
-        for x in 0..w {
-            let alpha = u32::from(mask[src_row + x]);
-            dst[dst_row + x] = blend_pixel(dst[dst_row + x], src[src_row + x], alpha);
+        if y >= corner_rows && y < height - corner_rows {
+            dst[dst_row..dst_row + w].copy_from_slice(&src[src_row..src_row + w]);
+        } else {
+            for x in 0..corner_cols {
+                let alpha = u32::from(mask[src_row + x]);
+                dst[dst_row + x] = blend_pixel(dst[dst_row + x], src[src_row + x], alpha);
+            }
+            if w > corner_cols * 2 {
+                dst[dst_row + corner_cols..dst_row + w - corner_cols]
+                    .copy_from_slice(&src[src_row + corner_cols..src_row + w - corner_cols]);
+            }
+            for x in (w - corner_cols)..w {
+                let alpha = u32::from(mask[src_row + x]);
+                dst[dst_row + x] = blend_pixel(dst[dst_row + x], src[src_row + x], alpha);
+            }
         }
     }
 
@@ -800,6 +843,7 @@ fn compose_card(
                     oy,
                     width,
                     height,
+                    corner_rows,
                     before,
                     mask,
                     0,
@@ -823,6 +867,7 @@ fn compose_card(
                     oy,
                     width,
                     height,
+                    corner_rows,
                     current,
                     mask,
                     mid,
@@ -840,9 +885,13 @@ fn compose_card(
     for y in mid..hinge_end {
         let src_row = y as usize * w;
         let dst_row = (oy + y) as usize * dst_stride + ox as usize;
-        for x in 0..w {
-            let alpha = u32::from(mask[src_row + x]);
-            dst[dst_row + x] = blend_pixel(dst[dst_row + x], theme.hinge, alpha);
+        if y >= corner_rows && y < height - corner_rows {
+            dst[dst_row..dst_row + w].fill(theme.hinge);
+        } else {
+            for x in 0..w {
+                let alpha = u32::from(mask[src_row + x]);
+                dst[dst_row + x] = blend_pixel(dst[dst_row + x], theme.hinge, alpha);
+            }
         }
     }
 }
@@ -855,6 +904,7 @@ fn resample_flap_band(
     oy: i32,
     width: i32,
     height: i32,
+    corner_rows: i32,
     src: &[u32],
     mask: &[u8],
     src_y_start: i32,
@@ -888,34 +938,180 @@ fn resample_flap_band(
         let r_start = (s0.floor() as i32).clamp(src_y_start, src_y_end - 1);
         let r_end = ((s1 - 1e-6).floor() as i32).clamp(r_start, src_y_end - 1);
 
-        acc.clear();
+        let edge_q = (edge_cov * 256.0).round() as u32;
+        let full_edge = edge_q >= 256;
+        let opaque_src = r_start >= corner_rows && r_end < height - corner_rows;
+        let dst_row = (oy + dy) as usize * dst_stride + ox as usize;
+        let dst_slice = &mut dst[dst_row..dst_row + w];
+
+        if r_start == r_end {
+            let src_row = r_start as usize * w;
+            let src_slice = &src[src_row..src_row + w];
+            if opaque_src && full_edge {
+                if shade >= 256 {
+                    dst_slice.copy_from_slice(src_slice);
+                } else {
+                    for (d, &s) in dst_slice.iter_mut().zip(src_slice) {
+                        *d = shade_pixel(s, shade);
+                    }
+                }
+            } else if opaque_src {
+                let alpha = (255 * edge_q + 128) >> 8;
+                for (d, &s) in dst_slice.iter_mut().zip(src_slice) {
+                    let fg = shade_pixel(s, shade);
+                    *d = blend_pixel(*d, fg, alpha);
+                }
+            } else {
+                let mask_slice = &mask[src_row..src_row + w];
+                for ((d, &s), &m) in dst_slice.iter_mut().zip(src_slice).zip(mask_slice) {
+                    let fg = shade_pixel(s, shade);
+                    let alpha = (u32::from(m) * edge_q + 128) >> 8;
+                    *d = blend_pixel(*d, fg, alpha);
+                }
+            }
+            continue;
+        }
+
+        if r_end == r_start + 1 {
+            let split = (r_start + 1) as f32;
+            let o0 = (split - s0).max(0.0);
+            let o1 = (s1 - split).max(0.0);
+            let sum_o = (o0 + o1).max(1e-6);
+            let w1 = ((o1 / sum_o) * 256.0).round().clamp(0.0, 256.0) as u32;
+            let w0 = 256 - w1;
+            let row0 = r_start as usize * w;
+            let row1 = (r_start + 1) as usize * w;
+            let src0 = &src[row0..row0 + w];
+            let src1 = &src[row1..row1 + w];
+            if opaque_src && full_edge {
+                for ((d, &p0), &p1) in dst_slice.iter_mut().zip(src0).zip(src1) {
+                    let rb =
+                        (((p0 & 0x00ff_00ff) * w0 + (p1 & 0x00ff_00ff) * w1) >> 8) & 0x00ff_00ff;
+                    let g =
+                        (((p0 & 0x0000_ff00) * w0 + (p1 & 0x0000_ff00) * w1) >> 8) & 0x0000_ff00;
+                    *d = shade_pixel(rb | g, shade);
+                }
+            } else if opaque_src {
+                let alpha = (255 * edge_q + 128) >> 8;
+                for ((d, &p0), &p1) in dst_slice.iter_mut().zip(src0).zip(src1) {
+                    let rb =
+                        (((p0 & 0x00ff_00ff) * w0 + (p1 & 0x00ff_00ff) * w1) >> 8) & 0x00ff_00ff;
+                    let g =
+                        (((p0 & 0x0000_ff00) * w0 + (p1 & 0x0000_ff00) * w1) >> 8) & 0x0000_ff00;
+                    let fg = shade_pixel(rb | g, shade);
+                    *d = blend_pixel(*d, fg, alpha);
+                }
+            } else {
+                let mask0 = &mask[row0..row0 + w];
+                let mask1 = &mask[row1..row1 + w];
+                for ((((d, &p0), &p1), &m0), &m1) in dst_slice
+                    .iter_mut()
+                    .zip(src0)
+                    .zip(src1)
+                    .zip(mask0)
+                    .zip(mask1)
+                {
+                    let rb =
+                        (((p0 & 0x00ff_00ff) * w0 + (p1 & 0x00ff_00ff) * w1) >> 8) & 0x00ff_00ff;
+                    let g =
+                        (((p0 & 0x0000_ff00) * w0 + (p1 & 0x0000_ff00) * w1) >> 8) & 0x0000_ff00;
+                    let a = (u32::from(m0) * w0 + u32::from(m1) * w1) >> 8;
+                    let fg = shade_pixel(rb | g, shade);
+                    let alpha = (a * edge_q + 128) >> 8;
+                    *d = blend_pixel(*d, fg, alpha);
+                }
+            }
+            continue;
+        }
+
+        let ar = &mut acc.r[..w];
+        let ag = &mut acc.g[..w];
+        let ab = &mut acc.b[..w];
+        let aa = &mut acc.a[..w];
+        ar.fill(0);
+        ag.fill(0);
+        ab.fill(0);
+        if !opaque_src {
+            aa.fill(0);
+        }
         let mut sum_w = 0u32;
         for sr in r_start..=r_end {
             let overlap = (s1.min((sr + 1) as f32) - s0.max(sr as f32)).max(0.0);
             let weight = (overlap / total_span * 65536.0).round().max(1.0) as u32;
             sum_w += weight;
             let row = sr as usize * w;
-            for x in 0..w {
-                let px = src[row + x];
-                let m = u32::from(mask[row + x]);
-                acc.r[x] += ((px >> 16) & 0xff) * weight;
-                acc.g[x] += ((px >> 8) & 0xff) * weight;
-                acc.b[x] += (px & 0xff) * weight;
-                acc.a[x] += m * weight;
+            let src_slice = &src[row..row + w];
+            if opaque_src {
+                for (((r, g), b), &px) in ar
+                    .iter_mut()
+                    .zip(ag.iter_mut())
+                    .zip(ab.iter_mut())
+                    .zip(src_slice)
+                {
+                    *r += ((px >> 16) & 0xff) * weight;
+                    *g += ((px >> 8) & 0xff) * weight;
+                    *b += (px & 0xff) * weight;
+                }
+            } else {
+                let mask_slice = &mask[row..row + w];
+                for ((((r, g), b), a), (&px, &m)) in ar
+                    .iter_mut()
+                    .zip(ag.iter_mut())
+                    .zip(ab.iter_mut())
+                    .zip(aa.iter_mut())
+                    .zip(src_slice.iter().zip(mask_slice))
+                {
+                    *r += ((px >> 16) & 0xff) * weight;
+                    *g += ((px >> 8) & 0xff) * weight;
+                    *b += (px & 0xff) * weight;
+                    *a += u32::from(m) * weight;
+                }
             }
         }
 
         let inv = ((1u64 << 32) + u64::from(sum_w) - 1) / u64::from(sum_w);
-        let edge_q = (edge_cov * 256.0).round() as u32;
-        let dst_row = (oy + dy) as usize * dst_stride + ox as usize;
-        for x in 0..w {
-            let r = ((u64::from(acc.r[x]) * inv) >> 32).min(255) as u32;
-            let g = ((u64::from(acc.g[x]) * inv) >> 32).min(255) as u32;
-            let b = ((u64::from(acc.b[x]) * inv) >> 32).min(255) as u32;
-            let a = ((u64::from(acc.a[x]) * inv) >> 32).min(255) as u32;
-            let fg = shade_pixel((r << 16) | (g << 8) | b, shade);
-            let alpha = (a * edge_q + 128) >> 8;
-            dst[dst_row + x] = blend_pixel(dst[dst_row + x], fg, alpha);
+        if opaque_src && full_edge {
+            for (((d, &rv), &gv), &bv) in dst_slice
+                .iter_mut()
+                .zip(ar.iter())
+                .zip(ag.iter())
+                .zip(ab.iter())
+            {
+                let r = ((u64::from(rv) * inv) >> 32).min(255) as u32;
+                let g = ((u64::from(gv) * inv) >> 32).min(255) as u32;
+                let b = ((u64::from(bv) * inv) >> 32).min(255) as u32;
+                *d = shade_pixel((r << 16) | (g << 8) | b, shade);
+            }
+        } else if opaque_src {
+            let alpha = (255 * edge_q + 128) >> 8;
+            for (((d, &rv), &gv), &bv) in dst_slice
+                .iter_mut()
+                .zip(ar.iter())
+                .zip(ag.iter())
+                .zip(ab.iter())
+            {
+                let r = ((u64::from(rv) * inv) >> 32).min(255) as u32;
+                let g = ((u64::from(gv) * inv) >> 32).min(255) as u32;
+                let b = ((u64::from(bv) * inv) >> 32).min(255) as u32;
+                let fg = shade_pixel((r << 16) | (g << 8) | b, shade);
+                *d = blend_pixel(*d, fg, alpha);
+            }
+        } else {
+            for ((((d, &rv), &gv), &bv), &av) in dst_slice
+                .iter_mut()
+                .zip(ar.iter())
+                .zip(ag.iter())
+                .zip(ab.iter())
+                .zip(aa.iter())
+            {
+                let r = ((u64::from(rv) * inv) >> 32).min(255) as u32;
+                let g = ((u64::from(gv) * inv) >> 32).min(255) as u32;
+                let b = ((u64::from(bv) * inv) >> 32).min(255) as u32;
+                let a = ((u64::from(av) * inv) >> 32).min(255) as u32;
+                let fg = shade_pixel((r << 16) | (g << 8) | b, shade);
+                let alpha = (a * edge_q + 128) >> 8;
+                *d = blend_pixel(*d, fg, alpha);
+            }
         }
     }
 }
@@ -927,9 +1123,23 @@ pub struct Status {
 }
 
 impl Status {
-    pub fn new(reminder: Reminder, now: u64) -> Self {
+    pub fn new(reminder: Reminder, now: u64, focus_seconds: u32, slacking_ms: Option<u64>) -> Self {
+        if reminder.rest_finished() {
+            return if let Some(elapsed_ms) = slacking_ms {
+                Self {
+                    label: "摸鱼中....",
+                    tint: WARM,
+                    seconds: elapsed_ms / 1000,
+                }
+            } else {
+                Self {
+                    label: "休息已结束 · 等待开始专注",
+                    tint: MINT,
+                    seconds: u64::from(focus_seconds),
+                }
+            };
+        }
         let (label, tint) = match (reminder.session, reminder.phase) {
-            (Session::Rest, Phase::Due) => ("休息已结束 · 等待开始专注", MINT),
             (Session::Rest, _) => ("起身休息中 · 剩余休息时间", MINT),
             (_, Phase::Idle) => ("久坐专注 · 等待开始", MINT),
             (_, Phase::Paused { .. }) if reminder.overclock => ("专注：正在超频！ · 已暂停", MUTED),
@@ -978,6 +1188,7 @@ pub(crate) struct FullClock {
     deck: CardDeck,
     card_buffer: Dib,
     status_buffer: Dib,
+    status_text_mask: Option<Dib>,
     status: Option<(&'static str, u32, u64, i32)>,
 }
 
@@ -1016,10 +1227,12 @@ impl FullClock {
             deck,
             card_buffer,
             status_buffer,
+            status_text_mask: None,
             status: None,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn invalidate(
         &mut self,
         hwnd: HWND,
@@ -1027,6 +1240,8 @@ impl FullClock {
         flips: [CardFlip; 3],
         reminder: Reminder,
         now: u64,
+        focus_seconds: u32,
+        slacking_ms: Option<u64>,
     ) -> bool {
         let mut dirty = false;
         for (card, flip) in self.deck.cards.iter_mut().zip(flips) {
@@ -1038,7 +1253,7 @@ impl FullClock {
                 dirty = true;
             }
         }
-        let status = Status::new(reminder, now);
+        let status = Status::new(reminder, now, focus_seconds, slacking_ms);
         let (value, total) = reminder.progress(now);
         let progress_px = (client.right as u64 * value / total) as i32;
         let signature = (status.label, status.tint, status.seconds, progress_px);
@@ -1050,6 +1265,7 @@ impl FullClock {
         dirty
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         dc: HDC,
@@ -1058,6 +1274,8 @@ impl FullClock {
         flips: [CardFlip; 3],
         reminder: Reminder,
         now: u64,
+        focus_seconds: u32,
+        slacking_ms: Option<u64>,
     ) -> io::Result<()> {
         let area = status_area(client, self.dpi);
         {
@@ -1081,13 +1299,22 @@ impl FullClock {
 
         let card_width = self.deck.width;
         let card_height = self.deck.height;
+        let corner_rows = (self.deck.theme.corner_radius.ceil() as i32 + 1).min(card_height / 2);
+        let top_band = corner_rows as usize * card_width as usize;
+        let bottom_start = (card_height - corner_rows) as usize * card_width as usize;
         for index in 0..self.deck.cards.len() {
             let rect = self.deck.cards[index].rect;
             if intersects(rect, dirty) && unsafe { RectVisible(dc, &rect) } != 0 {
-                self.card_buffer.pixels().fill(BACKGROUND);
+                let buf = self.card_buffer.pixels();
+                if corner_rows * 2 >= card_height {
+                    buf.fill(BACKGROUND);
+                } else {
+                    buf[..top_band].fill(BACKGROUND);
+                    buf[bottom_start..].fill(BACKGROUND);
+                }
                 self.deck.draw_card(
                     index,
-                    self.card_buffer.pixels(),
+                    buf,
                     card_width as usize,
                     0,
                     0,
@@ -1111,12 +1338,20 @@ impl FullClock {
         }
 
         if intersects(area, dirty) && unsafe { RectVisible(dc, &area) } != 0 {
-            self.draw_status(dc, area, reminder, now)?;
+            self.draw_status(dc, area, reminder, now, focus_seconds, slacking_ms)?;
         }
         Ok(())
     }
 
-    fn draw_status(&mut self, dc: HDC, area: RECT, reminder: Reminder, now: u64) -> io::Result<()> {
+    fn draw_status(
+        &mut self,
+        dc: HDC,
+        area: RECT,
+        reminder: Reminder,
+        now: u64,
+        focus_seconds: u32,
+        slacking_ms: Option<u64>,
+    ) -> io::Result<()> {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
         let buf_dc = self.status_buffer.dc;
@@ -1126,7 +1361,7 @@ impl FullClock {
             right: width,
             bottom: height,
         };
-        let status = Status::new(reminder, now);
+        let status = Status::new(reminder, now, focus_seconds, slacking_ms);
         fill(buf_dc, local, BACKGROUND)?;
         ok(unsafe { GdiFlush() })?;
         let track = scale(3, self.dpi);
@@ -1146,12 +1381,13 @@ impl FullClock {
         );
         let text: Vec<u16> = label.encode_utf16().collect();
         let tint = match (reminder.session, reminder.phase) {
+            (Session::Rest, Phase::Due) if slacking_ms.is_some() => WARM,
             (Session::Rest, _) => MINT,
             (_, Phase::Due) => WARM,
             (_, Phase::Paused { .. }) => 0x8e8e8e,
             _ => BLUE,
         };
-        draw_supersampled_text(
+        draw_supersampled_text_with_mask(
             self.status_buffer.pixels(),
             width,
             height,
@@ -1160,6 +1396,7 @@ impl FullClock {
             0xa7a7a7,
             DT_CENTER | DT_VCENTER,
             &self.label,
+            &mut self.status_text_mask,
         )?;
         let bar = RECT {
             top: height - track,
@@ -1458,8 +1695,181 @@ mod tests {
         let mut focus = Reminder::new(60, Session::Focus, 0);
         assert!(focus.update(60_000));
         let extended = focus.extend_focus(300, 60_000);
-        let status = Status::new(extended, 60_000);
+        let status = Status::new(extended, 60_000, 45 * 60, None);
         assert_eq!(status.label, "专注：正在超频！");
         assert_eq!(status.tint, MINT);
+    }
+
+    #[test]
+    fn rest_finished_status_shows_focus_duration_or_slacking_countup() {
+        let mut rest = Reminder::new(60, Session::Rest, 0);
+        assert!(rest.update(60_000));
+
+        let waiting = Status::new(rest, 60_000, 45 * 60, None);
+        assert_eq!(waiting.label, "休息已结束 · 等待开始专注");
+        assert_eq!(waiting.tint, MINT);
+        assert_eq!(waiting.seconds, 45 * 60);
+
+        let slacking_start = Status::new(rest, 60_000, 45 * 60, Some(0));
+        assert_eq!(slacking_start.label, "摸鱼中....");
+        assert_eq!(slacking_start.tint, WARM);
+        assert_eq!(slacking_start.seconds, 0);
+
+        let slacking_later = Status::new(rest, 125_900, 45 * 60, Some(65_900));
+        assert_eq!(slacking_later.label, "摸鱼中....");
+        assert_eq!(slacking_later.tint, WARM);
+        assert_eq!(slacking_later.seconds, 65);
+    }
+
+    #[test]
+    fn next_delay_sleeps_until_next_minute_when_seconds_hidden_and_idle() {
+        let mut tracker = FlipTracker::new();
+        let t0 = Instant::now();
+        tracker.sample(local_time(12, 34, 10, 250), false, t0);
+
+        // Idle (countdown_tick_ms = None) and seconds hidden: sleep ~49.73s until 59.98s.
+        let delay = tracker.next_delay(local_time(12, 34, 10, 250), false, None);
+        assert_eq!(delay, 49_730);
+
+        // Running countdown caps sleep to next 1s boundary.
+        let running_delay = tracker.next_delay(local_time(12, 34, 10, 250), false, Some(750));
+        assert_eq!(running_delay, 750);
+
+        // Seconds shown wakes every second minus lead time.
+        let sec_delay = tracker.next_delay(local_time(12, 34, 10, 250), true, None);
+        assert_eq!(sec_delay, 730);
+    }
+
+    #[test]
+    fn resample_flap_fast_paths_stay_within_one_channel_step_of_reference() {
+        #[allow(clippy::too_many_arguments)]
+        fn reference_resample(
+            dst: &mut [u32],
+            w: i32,
+            h: i32,
+            src: &[u32],
+            mask: &[u8],
+            src_y_start: i32,
+            src_y_end: i32,
+            dst_top_f: f32,
+            dst_bottom_f: f32,
+            shade: u32,
+        ) {
+            let dst_height_f = dst_bottom_f - dst_top_f;
+            let src_span_h = (src_y_end - src_y_start) as f32;
+            let dy_start = (dst_top_f.floor() as i32).clamp(0, h - 1);
+            let dy_end = ((dst_bottom_f - 1e-6).floor() as i32).clamp(0, h - 1);
+            let wu = w as usize;
+            let mut acc = RowAccum::new(wu);
+            for dy in dy_start..=dy_end {
+                let y_lo = (dy as f32).max(dst_top_f);
+                let y_hi = ((dy + 1) as f32).min(dst_bottom_f);
+                let edge_cov = (y_hi - y_lo).clamp(0.0, 1.0);
+                if edge_cov <= 0.0 {
+                    continue;
+                }
+                let s0 = (src_y_start as f32 + (y_lo - dst_top_f) / dst_height_f * src_span_h)
+                    .clamp(src_y_start as f32, src_y_end as f32);
+                let s1 = (src_y_start as f32 + (y_hi - dst_top_f) / dst_height_f * src_span_h)
+                    .clamp(src_y_start as f32, src_y_end as f32);
+                let total_span = (s1 - s0).max(1e-5);
+                let r_start = (s0.floor() as i32).clamp(src_y_start, src_y_end - 1);
+                let r_end = ((s1 - 1e-6).floor() as i32).clamp(r_start, src_y_end - 1);
+                acc.clear();
+                let mut sum_w = 0u32;
+                for sr in r_start..=r_end {
+                    let overlap = (s1.min((sr + 1) as f32) - s0.max(sr as f32)).max(0.0);
+                    let weight = (overlap / total_span * 65536.0).round().max(1.0) as u32;
+                    sum_w += weight;
+                    let row = sr as usize * wu;
+                    for x in 0..wu {
+                        let px = src[row + x];
+                        let m = u32::from(mask[row + x]);
+                        acc.r[x] += ((px >> 16) & 0xff) * weight;
+                        acc.g[x] += ((px >> 8) & 0xff) * weight;
+                        acc.b[x] += (px & 0xff) * weight;
+                        acc.a[x] += m * weight;
+                    }
+                }
+                let inv = ((1u64 << 32) + u64::from(sum_w) - 1) / u64::from(sum_w);
+                let edge_q = (edge_cov * 256.0).round() as u32;
+                let dst_row = dy as usize * wu;
+                for x in 0..wu {
+                    let r = ((u64::from(acc.r[x]) * inv) >> 32).min(255) as u32;
+                    let g = ((u64::from(acc.g[x]) * inv) >> 32).min(255) as u32;
+                    let b = ((u64::from(acc.b[x]) * inv) >> 32).min(255) as u32;
+                    let a = ((u64::from(acc.a[x]) * inv) >> 32).min(255) as u32;
+                    let fg = shade_pixel((r << 16) | (g << 8) | b, shade);
+                    let alpha = (a * edge_q + 128) >> 8;
+                    dst[dst_row + x] = blend_pixel(dst[dst_row + x], fg, alpha);
+                }
+            }
+        }
+
+        let (w, h) = (36, 48);
+        let radius = 6.0f32;
+        let corner_rows = (radius.ceil() as i32 + 1).min(h / 2);
+        let mask = rounded_mask(w, h, radius);
+        let mut src = vec![0u32; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 7 + y * 5) % 256) as u32;
+                let g = ((x * 3 + y * 11) % 256) as u32;
+                let b = ((x * 13 + y * 2) % 256) as u32;
+                src[(y * w + x) as usize] = (r << 16) | (g << 8) | b;
+            }
+        }
+        let mut acc = RowAccum::new(w as usize);
+        let mid = h / 2;
+        // Covers 1-row (1.0), 2-row (~0.75), and multi-row (~0.2) foreshortening.
+        for (top, bottom, shade) in [
+            (0.0, mid as f32, 256),
+            (mid as f32 - 17.3, mid as f32, 230),
+            (mid as f32 - 5.4, mid as f32, 196),
+        ] {
+            let mut fast = vec![0x112233u32; (w * h) as usize];
+            let mut ref_buf = vec![0x112233u32; (w * h) as usize];
+            resample_flap_band(
+                &mut fast,
+                w as usize,
+                0,
+                0,
+                w,
+                h,
+                corner_rows,
+                &src,
+                &mask,
+                0,
+                mid,
+                top,
+                bottom,
+                shade,
+                &mut acc,
+            );
+            reference_resample(&mut ref_buf, w, h, &src, &mask, 0, mid, top, bottom, shade);
+            for (idx, (&fp, &rp)) in fast.iter().zip(&ref_buf).enumerate() {
+                for shift in [16, 8, 0] {
+                    let fc = ((fp >> shift) & 0xff) as i32;
+                    let rc = ((rp >> shift) & 0xff) as i32;
+                    assert!(
+                        (fc - rc).abs() <= 1,
+                        "pixel {idx} channel mismatch: fast={fp:#08x}, ref={rp:#08x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flip_tracker_needs_vsync_stays_true_across_second_rollover_before_sample() {
+        let mut tracker = FlipTracker::new();
+        let t0 = Instant::now();
+        tracker.sample(local_time(11, 59, 59, 999), true, t0);
+        assert!(tracker.needs_vsync(local_time(11, 59, 59, 999), true));
+
+        // Clock rolled over to 000ms before sample() ran: must stay true so timer suppression never sleeps forever.
+        assert!(tracker.needs_vsync(local_time(12, 0, 0, 0), true));
+        assert!(tracker.needs_vsync(local_time(12, 0, 0, 0), false));
+        assert!(!tracker.needs_vsync(local_time(11, 59, 59, 0), false));
     }
 }

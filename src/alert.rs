@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -5,13 +6,15 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
 use crate::glass::{
     Box2, Dib, Font, Layer, MINT, MUTED, Text, WARM, WHITE, coverage, draw_supersampled_text, mix,
-    ok, scale,
+    ok, scale, segment_distance,
 };
 use crate::reminder::Session;
 use crate::settings::NotifyStyle;
@@ -23,9 +26,12 @@ pub const ACTION_START_FOCUS: usize = 3;
 pub const ACTION_OPEN_MAIN: usize = 4;
 pub const ACTION_DISMISS: usize = 5;
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const ALERT_CLASS: *const u16 = w!("LoopExit.Clock.Alert");
 const POPUP_WIDTH: i32 = 384;
 const POPUP_HEIGHT: i32 = 158;
+const POPUP_BADGE: Box2 = Box2::new(254, 22, 70, 22);
+const POPUP_CLOSE: Box2 = Box2::new(332, 21, 24, 24);
 
 #[derive(Clone, Copy)]
 pub struct AlertSpec {
@@ -42,13 +48,32 @@ struct AlertButton {
     action: usize,
 }
 
+struct PopupCloseState {
+    layer: Layer,
+    hover_close: bool,
+    tracking_leave: bool,
+}
+
 struct AlertState {
     owner: HWND,
     click_blank_opens_main: bool,
     buttons: Vec<AlertButton>,
     surface: Option<Dib>,
+    popup: RefCell<Option<PopupCloseState>>,
+    pressed_action: Cell<Option<usize>>,
+    acted: Cell<bool>,
     arrow: HCURSOR,
     hand: HCURSOR,
+}
+
+impl AlertState {
+    fn post_action_once(&self, action: usize) -> bool {
+        if self.acted.replace(true) {
+            return false;
+        }
+        unsafe { PostMessageW(self.owner, ACTION_MESSAGE, action, 0) };
+        true
+    }
 }
 
 pub struct AlertClass(HINSTANCE);
@@ -56,7 +81,7 @@ pub struct AlertClass(HINSTANCE);
 impl AlertClass {
     pub fn register(instance: HINSTANCE, icon: HICON, cursor: HCURSOR) -> io::Result<Self> {
         let class = WNDCLASSW {
-            style: CS_DBLCLKS,
+            style: 0,
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
             hIcon: icon,
@@ -114,6 +139,51 @@ impl Drop for AlertWindow {
     }
 }
 
+fn popup_close_dirty(dpi: u32) -> RECT {
+    Box2::new(
+        POPUP_CLOSE.x - 2,
+        POPUP_CLOSE.y - 2,
+        POPUP_CLOSE.width + 4,
+        POPUP_CLOSE.height + 4,
+    )
+    .physical(dpi)
+}
+
+fn paint_popup_close(layer: &mut Layer, hovered: bool) {
+    layer.restore_rect(popup_close_dirty(layer.dpi));
+    let (fill, fill_alpha, border_alpha, cross_color) = if hovered {
+        (0xd4e9fa, 0.22, 0.32, WHITE)
+    } else {
+        (0xb3d3ec, 0.10, 0.16, MUTED)
+    };
+    layer.paint_rounded(POPUP_CLOSE, 12.0, fill, fill_alpha, 0xe4ffff, border_alpha);
+
+    let rect = POPUP_CLOSE.physical(layer.dpi);
+    let aa = 96.0 / layer.dpi as f32;
+    let pixels = layer.dib.pixels();
+    let cx = POPUP_CLOSE.x as f32 + POPUP_CLOSE.width as f32 * 0.5;
+    let cy = POPUP_CLOSE.y as f32 + POPUP_CLOSE.height as f32 * 0.5;
+    let half = 3.8f32;
+    for y in rect.top.max(0)..rect.bottom.min(layer.height) {
+        let ly = (y as f32 + 0.5) * aa;
+        for x in rect.left.max(0)..rect.right.min(layer.width) {
+            let lx = (x as f32 + 0.5) * aa;
+            let d1 = segment_distance(lx, ly, (cx - half, cy - half), (cx + half, cy + half));
+            let d2 = segment_distance(lx, ly, (cx + half, cy - half), (cx - half, cy + half));
+            let index = (y * layer.width + x) as usize;
+            pixels[index] = mix(pixels[index], cross_color, coverage(d1.min(d2) - 0.70, aa));
+        }
+    }
+}
+
+fn update_popup_close(hwnd: HWND, popup: &mut PopupCloseState, hovered: bool) {
+    popup.hover_close = hovered;
+    paint_popup_close(&mut popup.layer, hovered);
+    let dirty = popup_close_dirty(popup.layer.dpi);
+    popup.layer.premultiply_rect(dirty);
+    let _ = popup.layer.present_layered(hwnd, Some(dirty));
+}
+
 fn show_popup(
     instance: HINSTANCE,
     owner: HWND,
@@ -127,6 +197,9 @@ fn show_popup(
         click_blank_opens_main: true,
         buttons: Vec::new(),
         surface: None,
+        popup: RefCell::new(None),
+        pressed_action: Cell::new(None),
+        acted: Cell::new(false),
         arrow,
         hand,
     });
@@ -172,10 +245,14 @@ fn show_popup(
         ),
     };
 
-    let badge_box = Box2::new(284, 23, 72, 22);
-    layer.paint_rounded(badge_box, 11.0, badge_tint, 0.16, badge_tint, 0.35);
+    layer.paint_rounded(POPUP_BADGE, 11.0, badge_tint, 0.16, badge_tint, 0.35);
+    paint_popup_close(&mut layer, false);
 
-    let mut buttons = Vec::with_capacity(2);
+    let mut buttons = Vec::with_capacity(3);
+    buttons.push(AlertButton {
+        rect: POPUP_CLOSE.physical(dpi),
+        action: ACTION_DISMISS,
+    });
     match spec.session {
         Session::Focus => {
             let extend_box = Box2::new(28, 94, 159, 32);
@@ -224,7 +301,7 @@ fn show_popup(
 
     layer.text(&title_font, 52, 23, &header, WHITE)?;
     layer.aligned_text(
-        badge_box,
+        POPUP_BADGE,
         &Text::from(badge_label),
         badge_tint,
         DT_CENTER,
@@ -237,6 +314,11 @@ fn show_popup(
         unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AlertState).as_mut() }
     {
         state.buttons = buttons;
+        *state.popup.borrow_mut() = Some(PopupCloseState {
+            layer,
+            hover_close: false,
+            tracking_leave: false,
+        });
     }
     unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     Ok(guard)
@@ -290,6 +372,9 @@ fn show_fullscreen(
         click_blank_opens_main: false,
         buttons: Vec::new(),
         surface: None,
+        popup: RefCell::new(None),
+        pressed_action: Cell::new(None),
+        acted: Cell::new(false),
         arrow,
         hand,
     });
@@ -749,17 +834,69 @@ unsafe extern "system" fn wndproc(
                 unsafe { SetCursor(cursor) };
                 return 1;
             }
-            WM_LBUTTONUP => {
+            WM_MOUSEMOVE => {
                 let pt = point_from(lparam);
-                if let Some(action) = button_at(&state.buttons, pt) {
-                    unsafe { PostMessageW(state.owner, ACTION_MESSAGE, action, 0) };
-                } else if state.click_blank_opens_main {
-                    unsafe { PostMessageW(state.owner, ACTION_MESSAGE, ACTION_OPEN_MAIN, 0) };
+                if let Ok(mut guard) = state.popup.try_borrow_mut()
+                    && let Some(popup) = guard.as_mut()
+                {
+                    if !popup.tracking_leave {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        popup.tracking_leave = unsafe { TrackMouseEvent(&mut track) != 0 };
+                    }
+                    let next_hover = button_at(&state.buttons, pt) == Some(ACTION_DISMISS);
+                    if next_hover != popup.hover_close {
+                        update_popup_close(hwnd, popup, next_hover);
+                    }
+                }
+                return 0;
+            }
+            WM_MOUSELEAVE => {
+                if let Ok(mut guard) = state.popup.try_borrow_mut()
+                    && let Some(popup) = guard.as_mut()
+                {
+                    popup.tracking_leave = false;
+                    if popup.hover_close {
+                        update_popup_close(hwnd, popup, false);
+                    }
+                }
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                state.pressed_action.set(None);
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                let pt = point_from(lparam);
+                let action = button_at(&state.buttons, pt)
+                    .or_else(|| state.click_blank_opens_main.then_some(ACTION_OPEN_MAIN));
+                state.pressed_action.set(action);
+                if action.is_some() {
+                    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd) };
+                }
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                let pressed = state.pressed_action.take();
+                if pressed.is_some() {
+                    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+                }
+                let pt = point_from(lparam);
+                let released = button_at(&state.buttons, pt)
+                    .or_else(|| state.click_blank_opens_main.then_some(ACTION_OPEN_MAIN));
+                if let Some(action) = released
+                    && pressed == Some(action)
+                {
+                    state.post_action_once(action);
                 }
                 return 0;
             }
             WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
-                unsafe { PostMessageW(state.owner, ACTION_MESSAGE, ACTION_DISMISS, 0) };
+                state.post_action_once(ACTION_DISMISS);
                 return 0;
             }
             _ => {}
@@ -849,5 +986,72 @@ mod tests {
         tone_fullscreen_backdrop(&mut dark, 16, 16);
         let dark_luma = dark[0] & 0xff;
         assert!((20..=32).contains(&dark_luma), "dark={dark_luma}");
+    }
+
+    #[test]
+    fn popup_close_button_hits_dismiss_without_overlapping_badge() {
+        let dpi = 96;
+        let close_rect = POPUP_CLOSE.physical(dpi);
+        let badge_rect = POPUP_BADGE.physical(dpi);
+        assert!(badge_rect.right <= close_rect.left);
+
+        let buttons = [
+            AlertButton {
+                rect: close_rect,
+                action: ACTION_DISMISS,
+            },
+            AlertButton {
+                rect: Box2::new(28, 94, 159, 32).physical(dpi),
+                action: ACTION_EXTEND,
+            },
+            AlertButton {
+                rect: Box2::new(197, 94, 159, 32).physical(dpi),
+                action: ACTION_REST,
+            },
+        ];
+        assert_eq!(
+            button_at(&buttons, POINT { x: 344, y: 33 }),
+            Some(ACTION_DISMISS)
+        );
+        assert_eq!(button_at(&buttons, POINT { x: 290, y: 33 }), None);
+    }
+
+    #[test]
+    fn popup_close_hover_brightens_button_pixels() {
+        let mut normal = Layer::with_size(96, POPUP_WIDTH, POPUP_HEIGHT, 24.0, false).unwrap();
+        normal.reset();
+        paint_popup_close(&mut normal, false);
+
+        let mut hovered = Layer::with_size(96, POPUP_WIDTH, POPUP_HEIGHT, 24.0, false).unwrap();
+        hovered.reset();
+        paint_popup_close(&mut hovered, true);
+
+        let bg_idx = (25usize * POPUP_WIDTH as usize) + 338usize;
+        let cross_idx = (33usize * POPUP_WIDTH as usize) + 344usize;
+        assert!(
+            (hovered.dib.pixels_ref()[bg_idx] & 0xff) > (normal.dib.pixels_ref()[bg_idx] & 0xff)
+        );
+        assert!(
+            (hovered.dib.pixels_ref()[cross_idx] & 0xff)
+                > (normal.dib.pixels_ref()[cross_idx] & 0xff)
+        );
+    }
+
+    #[test]
+    fn post_action_once_ignores_duplicate_rapid_clicks() {
+        let state = AlertState {
+            owner: null_mut(),
+            click_blank_opens_main: true,
+            buttons: Vec::new(),
+            surface: None,
+            popup: RefCell::new(None),
+            pressed_action: Cell::new(None),
+            acted: Cell::new(false),
+            arrow: null_mut(),
+            hand: null_mut(),
+        };
+        assert!(state.post_action_once(ACTION_START_FOCUS));
+        assert!(!state.post_action_once(ACTION_START_FOCUS));
+        assert!(!state.post_action_once(ACTION_DISMISS));
     }
 }
